@@ -326,3 +326,27 @@ math {
 html[data-image-antialiasing='off'] img {
   image-rendering: pixelated;
 }
+
+/* Sovereign Media Hub (SMHUB) Brand Palette Overrides */
+:root,
+[data-theme='light'] {
+  --affine-brand-color: #6663fd;
+  --affine-primary-color: #6663fd;
+  --affine-link-color: #5450e8;
+  --affine-text-emphasis-color: #6663fd;
+  --affine-v2-button-primary: #6663fd;
+  --affine-v2-icon-activated: #6663fd;
+  --affine-v2-text-emphasis: #6663fd;
+  --affine-v2-layer-insideBorder-primaryBorder: #6663fd;
+}
+
+[data-theme='dark'] {
+  --affine-brand-color: #7a77ff;
+  --affine-primary-color: #7a77ff;
+  --affine-link-color: #9390ff;
+  --affine-text-emphasis-color: #7a77ff;
+  --affine-v2-button-primary: #6663fd;
+  --affine-v2-icon-activated: #7a77ff;
+  --affine-v2-text-emphasis: #7a77ff;
+  --affine-v2-layer-insideBorder-primaryBorder: #7a77ff;
+}

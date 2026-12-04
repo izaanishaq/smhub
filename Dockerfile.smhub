@@ -1,0 +1,10 @@
+# Sovereign Media Hub (SMHUB) — Custom Rebranded AFFiNE v0.27.4 Image
+# Layers the source-built rebranded SMHUB web, admin, and mobile bundles
+# onto the official AFFiNE v0.27.4 backend & native runtime.
+
+FROM ghcr.io/toeverything/affine:v0.27.4
+
+RUN rm -rf /app/static
+COPY ./packages/frontend/apps/web/dist /app/static
+COPY ./packages/frontend/admin/dist /app/static/admin
+COPY ./packages/frontend/apps/mobile/dist /app/static/mobile

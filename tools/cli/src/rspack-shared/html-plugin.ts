@@ -61,7 +61,7 @@ export const getPublicPath = (BUILD_CONFIG: BUILD_CONFIG_TYPE) => {
   }
 };
 
-const DESCRIPTION = `There can be more than Notion and Miro. AFFiNE is a next-gen knowledge base that brings planning, sorting and creating all together.`;
+const DESCRIPTION = `Sovereign Media Hub (SMHUB) — unified workspace for docs, whiteboards, and creative systems by Sovereign Media.`;
 
 const gitShortHash = once(() => {
   const { GITHUB_SHA } = process.env;
