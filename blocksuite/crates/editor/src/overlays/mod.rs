@@ -290,9 +290,12 @@ pub fn outermost_callout_of<'a>(
 }
 
 /// Everything the overlays read about the page for one event or frame.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct OverlayScene<'a> {
     pub snapshot: &'a PageSnapshot,
+    /// The document that holds the element of the shown `affine:surface-ref` toolbar, when
+    /// that is another document of the workspace.
+    pub surface_ref_owner: Option<std::sync::Arc<PageSnapshot>>,
     pub layout: &'a FlowLayout,
     pub geometry: PageGeometry,
     /// Editor pane size in logical pixels.
@@ -689,6 +692,7 @@ mod pane_dismissal_tests {
             };
             let scene = OverlayScene {
                 snapshot: &snapshot,
+                surface_ref_owner: None,
                 layout: &layout,
                 geometry: page_geometry(590.0),
                 window: (590.0, 800.0),

@@ -120,7 +120,8 @@ impl Overlays {
     ) -> Vec<AnyElement> {
         // A reference whose element is gone keeps `Copy`, `Caption`, and `Delete`, so the
         // card can still be removed. Only a live element gets the title, Open, and its link.
-        let target = surface_ref_title(scene.snapshot, reference);
+        let owner = scene.surface_ref_owner.as_deref().unwrap_or(scene.snapshot);
+        let target = surface_ref_title(owner, reference);
         let block_id_owned = block_id.to_string();
         let action = |action: EmbedToolbarAction| OverlayEvent::EmbedToolbarAction {
             block_id: block_id_owned.clone(),

@@ -272,7 +272,18 @@ impl DesktopEditorHost {
             }
         }
 
-        directory.refresh(store);
+        let active = store.active_workspace().id.clone();
+        let shown: Vec<String> = self
+            .pane_editors
+            .values()
+            .chain(self.peek_editor.iter())
+            .filter(|mounted| mounted.workspace_id == active)
+            .map(|mounted| mounted.doc_id.clone())
+            .collect();
+        for doc_id in shown {
+            directory.load_shown_docs(store, &doc_id);
+        }
+        let content_changed = directory.refresh(store);
 
         // 3. Fan out the store changes to the mounted editors.
         let workspace_id = &store.active_workspace().id;
@@ -282,6 +293,12 @@ impl DesktopEditorHost {
             .chain(self.peek_editor.iter_mut())
             .filter(|mounted| &mounted.workspace_id == workspace_id)
         {
+            if DesktopDirectory::shows_any(store, &mounted.doc_id, &content_changed) {
+                // A card of this document shows content that changed in another document.
+                mounted
+                    .entity
+                    .update(cx, |view, cx| view.edit_document(cx, |_| ()));
+            }
             let entry = store
                 .get_doc(&mounted.doc_id)
                 .filter(|entry| entry.revision > mounted.last_synced_store_rev);
@@ -543,6 +560,16 @@ impl DesktopEditorHost {
         Some(entity)
     }
 
+    /// Load the documents whose content `doc_id` shows before an editor mounts it, so that its
+    /// synced cards and surface references show that content in the first frame.
+    fn load_shown_docs(&mut self, store: &mut DesktopDocStore, doc_id: &str) {
+        let workspace_id = store.active_workspace().id.clone();
+        self.directories
+            .entry(workspace_id.clone())
+            .or_insert_with(|| DesktopDirectory::new(workspace_id))
+            .load_shown_docs(store, doc_id);
+    }
+
     /// Ensure an interactive `Entity<PlaygroundView>` is mounted for `pane_id` showing `doc_id`.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_pane_editor(
@@ -561,6 +588,7 @@ impl DesktopEditorHost {
         if store.ensure_doc_hydrated(doc_id).is_err() {
             return None;
         }
+        self.load_shown_docs(store, doc_id);
         let origin = self
             .workspace_origins
             .get(&store.active_workspace().id)
@@ -619,6 +647,7 @@ impl DesktopEditorHost {
         if store.ensure_doc_hydrated(doc_id).is_err() {
             return None;
         }
+        self.load_shown_docs(store, doc_id);
         let origin = self
             .workspace_origins
             .get(&store.active_workspace().id)

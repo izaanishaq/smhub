@@ -9,6 +9,11 @@ use crate::{DocError, DocResult, schema::UnknownBlock};
 use super::{PageDocSession, ResolvedSelection, SelectionSnapshot, block_target};
 
 impl PageDocSession {
+    /// The key that marks an embed op in the text deltas of a block snapshot
+    /// ([`Self::export_block_tree`]). A snapshot reader writes the `insert` of such an op back
+    /// as one embed, also when it is a string.
+    pub const EMBED_OP_KEY: &str = "$blocksuite:internal:embed$";
+
     /// Update `prop:size` on an existing `affine:image` or `affine:attachment` block so imported
     /// blobs persist exact byte lengths (`0.27.5` `import.ts:322`) instead of `-1`.
     pub fn set_block_size_bytes(
@@ -316,9 +321,10 @@ impl PageDocSession {
                         .collect::<DocResult<_>>()?,
                 ))
             }
-            SessionReadValue::Text(_) => Ok(
-                serde_json::json!({"$blocksuite:internal:text$":true, "delta":self.export_y_value(value)?}),
-            ),
+            SessionReadValue::Text(id) => Ok(serde_json::json!({
+                "$blocksuite:internal:text$": true,
+                "delta": self.export_text_delta(&TypeTarget::Identity(id.clone()), true)?,
+            })),
             _ => self.export_y_value(value),
         }
     }
@@ -343,51 +349,7 @@ impl PageDocSession {
                 Ok(JsonValue::Array(arr))
             }
             SessionReadValue::Text(id) => {
-                let delta = self
-                    .session
-                    .read_text_delta(&TypeTarget::Identity(id.clone()))?;
-                let mut ops: Vec<JsonValue> = Vec::with_capacity(delta.len());
-                for op in delta {
-                    if let TextDeltaOp::Insert { insert, format } = op {
-                        let attrs_obj = format.filter(|a| !a.is_empty()).map(|attrs| {
-                            let mut attr_map = JsonMap::new();
-                            for (k, v) in attrs {
-                                attr_map.insert(k, any_to_normalized_json(&v));
-                            }
-                            JsonValue::Object(attr_map)
-                        });
-
-                        if let TextInsert::Text(s) = insert {
-                            // Coalesce adjacent string inserts with identical attributes (matching Yjs toDelta()).
-                            if let Some(JsonValue::Object(prev)) = ops.last_mut()
-                                && prev.get("attributes") == attrs_obj.as_ref()
-                                && let Some(JsonValue::String(prev_s)) = prev.get_mut("insert")
-                            {
-                                prev_s.push_str(&s);
-                                continue;
-                            }
-                            let mut obj = JsonMap::new();
-                            obj.insert("insert".to_string(), JsonValue::String(s));
-                            if let Some(a) = attrs_obj {
-                                obj.insert("attributes".to_string(), a);
-                            }
-                            ops.push(JsonValue::Object(obj));
-                        } else if let TextInsert::Embed(items) = insert {
-                            let embed_val = if items.len() == 1 {
-                                any_to_normalized_json(&items[0])
-                            } else {
-                                JsonValue::Array(items.iter().map(any_to_normalized_json).collect())
-                            };
-                            let mut obj = JsonMap::new();
-                            obj.insert("insert".to_string(), embed_val);
-                            if let Some(a) = attrs_obj {
-                                obj.insert("attributes".to_string(), a);
-                            }
-                            ops.push(JsonValue::Object(obj));
-                        }
-                    }
-                }
-                Ok(JsonValue::Array(ops))
+                self.export_text_delta(&TypeTarget::Identity(id.clone()), false)
             }
             SessionReadValue::Doc { guid, .. } => Ok(JsonValue::String(guid.clone())),
             SessionReadValue::XmlElement { identity, .. }
@@ -400,6 +362,62 @@ impl PageDocSession {
             }
             SessionReadValue::XmlHook { name, .. } => Ok(JsonValue::String(name.clone())),
         }
+    }
+
+    /// The Yjs delta of the text `target` as JSON. Adjacent text inserts with equal
+    /// attributes merge, like Yjs `toDelta()`. Each embedded value is an op of its own. With
+    /// `mark_embeds`, each embed op also carries [`Self::EMBED_OP_KEY`], so that a reader can
+    /// tell a string payload from text. Yjs ignores the key.
+    fn export_text_delta(&self, target: &TypeTarget, mark_embeds: bool) -> DocResult<JsonValue> {
+        let mut ops: Vec<JsonValue> = Vec::new();
+        let mut last_is_text = false;
+        for op in self.session.read_text_delta(target)? {
+            let TextDeltaOp::Insert { insert, format } = op else {
+                continue;
+            };
+            let attributes = format.filter(|a| !a.is_empty()).map(|attrs| {
+                JsonValue::Object(
+                    attrs
+                        .iter()
+                        .map(|(k, v)| (k.clone(), any_to_normalized_json(v)))
+                        .collect(),
+                )
+            });
+            let make_op = |insert: JsonValue, embed: bool| {
+                let mut obj = JsonMap::new();
+                obj.insert("insert".to_owned(), insert);
+                if let Some(attributes) = &attributes {
+                    obj.insert("attributes".to_owned(), attributes.clone());
+                }
+                if embed && mark_embeds {
+                    obj.insert(Self::EMBED_OP_KEY.to_owned(), JsonValue::Bool(true));
+                }
+                JsonValue::Object(obj)
+            };
+            match insert {
+                TextInsert::Text(text) => {
+                    if last_is_text
+                        && let Some(JsonValue::Object(prev)) = ops.last_mut()
+                        && prev.get("attributes") == attributes.as_ref()
+                        && let Some(JsonValue::String(prev_text)) = prev.get_mut("insert")
+                    {
+                        prev_text.push_str(&text);
+                        continue;
+                    }
+                    ops.push(make_op(JsonValue::String(text), false));
+                    last_is_text = true;
+                }
+                TextInsert::Embed(values) => {
+                    ops.extend(
+                        values
+                            .iter()
+                            .map(|value| make_op(any_to_normalized_json(value), true)),
+                    );
+                    last_is_text = false;
+                }
+            }
+        }
+        Ok(JsonValue::Array(ops))
     }
 }
 

@@ -1101,3 +1101,69 @@ fn replace_blocks_update_keeps_only_the_seed_blocks_of_a_new_document() -> DocRe
     assert_eq!(reopened.export_doc_json()?, json);
     Ok(())
 }
+
+#[test]
+fn export_block_tree_marks_embeds_and_keeps_their_bounds_payloads_and_marks() -> DocResult {
+    use y_octo::{TextDeltaOp, TextInsert};
+
+    let mut page = PageDocSession::new("doc", 23)?;
+    page.add_block(
+        "root",
+        BlockSpec::Page {
+            title: "Doc".into(),
+        },
+        None,
+        None,
+        0,
+    )?;
+    page.add_block(
+        "note",
+        BlockSpec::Note { xywh: None },
+        Some("root"),
+        None,
+        1,
+    )?;
+    page.add_block("p", paragraph(""), Some("note"), None, 2)?;
+    let mark = |key: &str| Some(TextAttributes::from([(key.to_string(), Any::True)]));
+    let object = Any::Object(Box::new(
+        [
+            ("type".to_string(), Any::String("mention".into())),
+            ("id".to_string(), Any::String("u1".into())),
+        ]
+        .into_iter()
+        .collect(),
+    ));
+    let insert = |insert, format| TextDeltaOp::Insert { insert, format };
+    page.apply_text_delta(
+        "p",
+        "prop:text",
+        &[
+            insert(TextInsert::Text("A".into()), None),
+            insert(TextInsert::Embed(vec![object]), mark("bold")),
+            insert(TextInsert::Text("B".into()), mark("bold")),
+            insert(
+                TextInsert::Embed(vec![Any::String("inline-object".into())]),
+                mark("italic"),
+            ),
+            insert(TextInsert::Text("Anchor".into()), mark("italic")),
+        ],
+        3,
+    )?;
+
+    let embed = PageDocSession::EMBED_OP_KEY;
+    let tree = page.export_block_tree("p")?;
+    assert_eq!(
+        tree["props"]["text"],
+        serde_json::json!({
+            "$blocksuite:internal:text$": true,
+            "delta": [
+                {"insert": "A"},
+                {"insert": {"id": "u1", "type": "mention"}, "attributes": {"bold": true}, embed: true},
+                {"insert": "B", "attributes": {"bold": true}},
+                {"insert": "inline-object", "attributes": {"italic": true}, embed: true},
+                {"insert": "Anchor", "attributes": {"italic": true}},
+            ],
+        })
+    );
+    Ok(())
+}

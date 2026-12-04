@@ -503,3 +503,126 @@ fn short_window_scrolls_the_reference_open_menu_to_center_peek() {
         assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-sync"));
     });
 }
+
+#[test]
+fn cross_doc_surface_ref_previews_its_owner_and_opens_the_owner_in_edgeless() {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+    state.sidebar.open = false;
+    {
+        let board = state.store.docs.get_mut("doc-board").unwrap();
+        board
+            .session
+            .add_surface_element(
+                "surface-board",
+                "group-board",
+                "a9",
+                SurfaceElementSpec::Group {
+                    seed: 9,
+                    title: "Board group".into(),
+                    children: vec!["shape-sidebar".into(), "shape-workbench".into()],
+                },
+                9_050,
+            )
+            .unwrap();
+        board.revision = board.session.revision();
+        board.snapshot = board.session.read_page_snapshot().unwrap();
+    }
+    state.open_doc_in_active_pane("doc-arch");
+    let (platform, app, handle, window) = open_test_shell(state, 1440, 900);
+    let ui = Shell {
+        platform,
+        app,
+        handle,
+        window,
+    };
+    ui.frame();
+    ui.edit_arch(|page| {
+        for (index, (id, reference, flavour)) in [
+            ("sr-board-frame", "frame-notes", "affine:frame"),
+            ("sr-board-group", "group-board", "group"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            page.add_block(
+                id,
+                BlockSpec::SurfaceRef {
+                    reference: reference.into(),
+                    ref_flavour: flavour.into(),
+                    caption: String::new(),
+                },
+                Some("note-arch"),
+                Some(index as u64),
+                9_100,
+            )
+            .unwrap();
+        }
+    });
+    ui.frame();
+
+    for (block, target, title) in [
+        ("sr-board-frame", "frame-notes", "Spatial notes"),
+        ("sr-board-group", "group-board", "Board group"),
+    ] {
+        for path in ["active_view", "center_peek"] {
+            ui.update(|shell, _, cx| {
+                shell.state.peek_view.close();
+                let scope = shell.state.current_scope();
+                shell.state.split.active_mut().navigate(
+                    scope,
+                    DesktopRoute::Doc("doc-arch".into()),
+                    Some(DocViewMode::Page),
+                );
+                cx.notify();
+            });
+            ui.frame();
+            let editor = ui.pane_editor();
+            ui.update(|_, _, cx| {
+                let layout = editor.read(cx).flow_layout().unwrap();
+                // A card without its element shows the caption or `Canvas Frame`.
+                assert_eq!(layout.block(block).unwrap().body.plain, title, "{block}");
+            });
+            ui.click(&format!("page.block.{block}"));
+            ui.update(|_, window, _| {
+                let frame = window.frame_snapshot();
+                assert_eq!(
+                    frame.elements["overlay.embed_toolbar.title"]
+                        .text
+                        .as_deref(),
+                    Some(title)
+                );
+            });
+            if path == "active_view" {
+                ui.evidence(&format!("cross-doc-surface-ref-{block}.png"));
+                ui.click("overlay.embed_toolbar.open");
+            } else {
+                ui.click("overlay.embed_toolbar.open_menu_trigger");
+                ui.click("overlay.embed_toolbar.open_menu.center_peek");
+            }
+            ui.frame();
+            ui.update(|shell, _, cx| {
+                let (doc, mode, editor) = if path == "center_peek" {
+                    (
+                        shell.state.peek_view.doc_id.clone(),
+                        shell.state.peek_view.mode,
+                        shell.editor_host().peek_entity().unwrap(),
+                    )
+                } else {
+                    let pane = shell.state.split.active();
+                    (
+                        pane.active_route().doc_id().map(str::to_owned),
+                        Some(pane.active_mode()),
+                        shell.editor_host().pane_entity(pane.id).unwrap(),
+                    )
+                };
+                assert_eq!(doc.as_deref(), Some("doc-board"), "{block} {path}");
+                assert_eq!(mode, Some(DocViewMode::Edgeless), "{block} {path}");
+                assert_eq!(
+                    editor.read(cx).edgeless_selection(),
+                    &BTreeSet::from([target.to_string()]),
+                    "{block} {path}"
+                );
+            });
+        }
+    }
+}

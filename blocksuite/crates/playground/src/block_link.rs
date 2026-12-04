@@ -459,12 +459,11 @@ impl PlaygroundView {
                 .authoring
                 .painted_items
                 .iter()
+                // `elementIds` names any canvas item, frames and other blocks included
+                // (`gfx.getElementById`); `blockIds` names blocks only.
                 .filter(|item| {
-                    if item.surface_id.is_some() {
-                        elements.contains(&item.id)
-                    } else {
-                        blocks.contains(&item.id)
-                    }
+                    elements.contains(&item.id)
+                        || (item.surface_id.is_none() && blocks.contains(&item.id))
                 })
                 .map(|item| item.id.clone())
                 .collect();

@@ -611,6 +611,7 @@ mod tests {
                 });
                 let scene = OverlayScene {
                     snapshot: &snapshot,
+                    surface_ref_owner: None,
                     layout: &layout,
                     geometry,
                     window: (window_width, 800.0),

@@ -6,6 +6,7 @@ use ui::{AnyElement, ClipboardItem, Context, KeyDownEvent, MouseDownEvent, Windo
 use crate::{
     PlaygroundMode, PlaygroundView,
     block_flow::{FlowKind, FlowLayout, PagePaint},
+    directory::linked_surface_ref_owner,
     editor_session::{DocPoint, DocumentSelection},
     theme::Palette,
 };
@@ -66,8 +67,11 @@ impl PlaygroundView {
             pivot: (t.pivot.0 - dx, t.pivot.1 - dy),
             ..t
         });
+        let surface_ref_owner = selected_embed_block
+            .and_then(|id| linked_surface_ref_owner(snapshot, self.doc_directory(), id));
         OverlayScene {
             snapshot,
+            surface_ref_owner,
             layout,
             geometry: self.current_page_geometry(self.window_size.0),
             window: self.window_size,

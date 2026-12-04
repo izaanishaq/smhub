@@ -11,7 +11,7 @@ use blocksuite_playground_doc::{
 use ui::{Context, Window};
 use y_octo::{Any, SessionValue, TextAttributes};
 
-use crate::{PlaygroundView, edgeless::paste_convert::json_to_any};
+use crate::{PlaygroundView, directory::surface_ref_owner, edgeless::paste_convert::json_to_any};
 
 use super::{
     BlockMenuAction, DocEdit, EmbedToolbarAction, OpenDocRequest, OverlayEvent, ReferenceOpenMode,
@@ -135,28 +135,38 @@ impl PlaygroundView {
             .map(|b| b.block_id.as_str())
     }
 
-    /// The request that opens the whiteboard element of a surface reference in Edgeless. A
-    /// frame is a block, so it goes in `blockIds`, like `Copy original link` writes it. Other
-    /// elements go in `elementIds`.
+    /// The request that opens the whiteboard element of a surface reference in Edgeless, in the
+    /// document that holds it (`surface-ref-block.ts` `open`): the element goes in `elementIds`.
+    /// `None` when no document holds the element.
     fn surface_ref_open_request(
         &self,
         reference: &str,
         open_mode: ReferenceOpenMode,
     ) -> Option<OpenDocRequest> {
         let snapshot = self.snapshot.as_deref()?;
+        let owner = surface_ref_owner(snapshot, Some(self.doc_directory()), reference)?;
+        Some(OpenDocRequest {
+            doc_id: owner.doc_id.clone(),
+            mode: Some(crate::directory::EditorDocMode::Edgeless),
+            block_ids: Vec::new(),
+            element_ids: vec![reference.to_string()],
+            open_mode,
+        })
+    }
+
+    /// `Copy original link` (AFFiNE `copy-link-to-surface-ref`): the Edgeless link of this
+    /// document with the target in `blockIds` when it is a block, else in `elementIds`. `None`
+    /// when no document holds the target.
+    fn surface_ref_original_link(&self, reference: &str) -> Option<String> {
+        let snapshot = self.snapshot.as_deref()?;
+        let owner = surface_ref_owner(snapshot, Some(self.doc_directory()), reference)?;
         let ids = vec![reference.to_string()];
-        let (block_ids, element_ids) = if snapshot.block(reference).is_some() {
+        let (block_ids, element_ids) = if owner.block(reference).is_some() {
             (ids, Vec::new())
         } else {
             (Vec::new(), ids)
         };
-        Some(OpenDocRequest {
-            doc_id: snapshot.doc_id.clone(),
-            mode: Some(crate::directory::EditorDocMode::Edgeless),
-            block_ids,
-            element_ids,
-            open_mode,
-        })
+        Some(self.workspace_link_url(&snapshot.doc_id, Some("edgeless"), &block_ids, &element_ids))
     }
 
     fn run_surface_ref_toolbar_action(
@@ -173,15 +183,7 @@ impl PlaygroundView {
             EmbedToolbarAction::OpenInCenterPeek => ReferenceOpenMode::CenterPeek,
             EmbedToolbarAction::CopyOriginalLink => {
                 self.overlays.close_block_submenu();
-                if let Some(req) =
-                    self.surface_ref_open_request(reference, ReferenceOpenMode::ActiveView)
-                {
-                    let url = self.workspace_link_url(
-                        &req.doc_id,
-                        Some("edgeless"),
-                        &req.block_ids,
-                        &req.element_ids,
-                    );
+                if let Some(url) = self.surface_ref_original_link(reference) {
                     cx.write_to_clipboard(ui::ClipboardItem::new_string(url));
                     self.show_timed_context_toast("Copied link to clipboard", cx);
                 }
@@ -194,7 +196,8 @@ impl PlaygroundView {
         let Some(req) = self.surface_ref_open_request(reference, open_mode) else {
             return;
         };
-        if self.has_open_doc_handler() {
+        let local = self.page_id.as_deref() == Some(req.doc_id.as_str());
+        if self.has_open_doc_handler() || !local {
             self.dispatch_open_doc_request(req, window, cx);
         } else if open_mode == ReferenceOpenMode::ActiveView {
             // Without a host shell, `Open in edgeless` switches this view to the whiteboard and

@@ -16,6 +16,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod surface_ref;
+
+pub use surface_ref::{SurfaceRefOwner, linked_surface_ref_owner, surface_ref_owner};
+
 /// Canonical document identifier owned by the editor domain.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EditorDocId(pub String);
@@ -238,6 +242,13 @@ pub trait WorkspaceDocDirectory {
         _id: &EditorDocId,
     ) -> Option<Arc<blocksuite_playground_doc::read::PageSnapshot>> {
         None
+    }
+
+    /// The documents that [`Self::doc_snapshot`] has a snapshot of, in a stable order. An
+    /// `affine:surface-ref` whose element is not in its own document searches these documents
+    /// (`surface-ref-block.ts` `findReferencedModel`).
+    fn snapshot_doc_ids(&self) -> Vec<EditorDocId> {
+        Vec::new()
     }
 }
 
@@ -743,6 +754,14 @@ impl WorkspaceDocDirectory for InMemoryDocDirectory {
     ) -> Option<Arc<blocksuite_playground_doc::read::PageSnapshot>> {
         self.snapshots.get(id).cloned()
     }
+
+    fn snapshot_doc_ids(&self) -> Vec<EditorDocId> {
+        self.snapshots
+            .keys()
+            .filter(|id| self.docs.contains_key(*id))
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1198,5 +1217,6 @@ mod tests {
         dir.seed_created_doc(&created.id, update).expect("seed");
         let snapshot = dir.doc_snapshot(&created.id).expect("snapshot");
         assert!(snapshot.block("seed-p").is_some());
+        assert_eq!(dir.snapshot_doc_ids(), [created.id]);
     }
 }

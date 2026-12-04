@@ -425,6 +425,7 @@ impl<'a> FlowPass<'a> {
                 {
                     super::surface_ref::surface_ref_fingerprint(
                         self.input.snapshot,
+                        self.input.doc_directory,
                         reference,
                         &node.id,
                     )

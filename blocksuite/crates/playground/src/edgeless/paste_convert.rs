@@ -233,40 +233,44 @@ pub(super) fn remap_connector_endpoint(
     SessionValue::Any(Any::Object(Box::new(out.into_iter().collect())))
 }
 
+/// Decode a BlockSuite delta into Y.Text ops. A string `insert` is text unless the op carries
+/// [`PageDocSession::EMBED_OP_KEY`]. Any other `insert` is one embed. With `id_map`, a
+/// `reference` mark points at the copied page.
 pub(super) fn decode_delta_with_remapped_refs(
     delta: &[Value],
     id_map: Option<&HashMap<String, String>>,
 ) -> SessionValue {
-    let mut ops = Vec::with_capacity(delta.len());
-    for op in delta {
-        if let Some(s) = op.get("insert").and_then(Value::as_str) {
+    let remap = |key: &String, value: &Value| -> (String, Any) {
+        if key == "reference"
+            && let Some(map) = id_map
+            && let Some(reference) = value.as_object()
+            && let Some(new_page) = reference
+                .get("pageId")
+                .and_then(Value::as_str)
+                .and_then(|old| map.get(old))
+        {
+            let mut reference = reference.clone();
+            reference.insert("pageId".to_owned(), Value::String(new_page.clone()));
+            return (key.clone(), json_to_any(&Value::Object(reference)));
+        }
+        (key.clone(), json_to_any(value))
+    };
+    let ops = delta
+        .iter()
+        .filter_map(|op| {
+            let insert = op.get("insert")?;
+            let embed = op.get(PageDocSession::EMBED_OP_KEY) == Some(&Value::Bool(true));
+            let insert = match insert {
+                Value::String(text) if !embed => TextInsert::Text(text.clone()),
+                value => TextInsert::Embed(vec![json_to_any(value)]),
+            };
             let format = op
                 .get("attributes")
                 .and_then(Value::as_object)
-                .map(|attrs| {
-                    attrs
-                        .iter()
-                        .map(|(ak, av)| {
-                            if ak == "reference"
-                                && let Some(map) = id_map
-                                && let Some(ref_obj) = av.as_object()
-                                && let Some(old_pid) = ref_obj.get("pageId").and_then(Value::as_str)
-                                && let Some(new_pid) = map.get(old_pid)
-                            {
-                                let mut cloned = ref_obj.clone();
-                                cloned.insert("pageId".to_string(), Value::String(new_pid.clone()));
-                                return (ak.clone(), json_to_any(&Value::Object(cloned)));
-                            }
-                            (ak.clone(), json_to_any(av))
-                        })
-                        .collect()
-                });
-            ops.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(s.to_string()),
-                format,
-            });
-        }
-    }
+                .map(|attrs| attrs.iter().map(|(k, v)| remap(k, v)).collect());
+            Some(TextDeltaOp::Insert { insert, format })
+        })
+        .collect();
     SessionValue::Text(ops)
 }
 

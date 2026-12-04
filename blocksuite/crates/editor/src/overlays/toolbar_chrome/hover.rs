@@ -499,6 +499,7 @@ mod tests {
         let local_collapsed = BTreeSet::new();
         let scene = OverlayScene {
             snapshot: &snapshot,
+            surface_ref_owner: None,
             layout: &layout,
             geometry: PageGeometry {
                 viewport_width: 1280.0,
