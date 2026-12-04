@@ -327,7 +327,7 @@ html[data-image-antialiasing='off'] img {
   image-rendering: pixelated;
 }
 
-/* Sovereign Media Hub (SMHUB) Brand Palette Overrides */
+/* Sovereign Media Hub (SMHUB) Brand Palette & Studio UX Polish */
 :root,
 [data-theme='light'] {
   --affine-brand-color: #6663fd;
@@ -338,15 +338,78 @@ html[data-image-antialiasing='off'] img {
   --affine-v2-icon-activated: #6663fd;
   --affine-v2-text-emphasis: #6663fd;
   --affine-v2-layer-insideBorder-primaryBorder: #6663fd;
+  --affine-background-primary-color: #ffffff;
+  --affine-background-secondary-color: #fbf8f1;
+  --affine-v2-layer-background-primary: #ffffff;
+  --affine-v2-layer-background-secondary: #fbf8f1;
+  --affine-editor-width: 900px;
 }
 
 [data-theme='dark'] {
   --affine-brand-color: #7a77ff;
   --affine-primary-color: #7a77ff;
-  --affine-link-color: #9390ff;
-  --affine-text-emphasis-color: #7a77ff;
+  --affine-link-color: #9e9bff;
+  --affine-text-emphasis-color: #8c89ff;
   --affine-v2-button-primary: #6663fd;
-  --affine-v2-icon-activated: #7a77ff;
-  --affine-v2-text-emphasis: #7a77ff;
+  --affine-v2-icon-activated: #8c89ff;
+  --affine-v2-text-emphasis: #8c89ff;
   --affine-v2-layer-insideBorder-primaryBorder: #7a77ff;
+  --affine-background-primary-color: #0b0b10;
+  --affine-background-secondary-color: #111118;
+  --affine-background-tertiary-color: #181824;
+  --affine-v2-layer-background-primary: #0b0b10;
+  --affine-v2-layer-background-secondary: #111118;
+  --affine-v2-layer-background-tertiary: #181824;
+  --affine-v2-layer-background-overlayPanel: #151520;
+  --affine-v2-layer-insideBorder-border: #252536;
+  --affine-border-color: #252536;
+  --affine-text-primary-color: #f4f2ec;
+  --affine-v2-text-primary: #f4f2ec;
+  --affine-v2-text-secondary: #a7a7bc;
+  --affine-editor-width: 900px;
+}
+
+/* Gallery-framed visual cards for uploaded Figma boards & media */
+affine-image img,
+.affine-image-wrapper img {
+  border-radius: 14px !important;
+  border: 1px solid rgba(102, 99, 253, 0.22);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+affine-image:hover img,
+.affine-image-wrapper:hover img {
+  border-color: rgba(102, 99, 253, 0.5);
+  box-shadow: 0 16px 40px rgba(102, 99, 253, 0.16);
+}
+
+/* Elevated editorial typography & visual hierarchy */
+doc-title {
+  letter-spacing: -0.025em;
+}
+
+affine-paragraph h1,
+affine-paragraph h2,
+affine-paragraph h3 {
+  letter-spacing: -0.02em;
+}
+
+/* Sovereign Media tinted quote & callout blocks */
+affine-paragraph .quote {
+  border-left: 3px solid #6663fd !important;
+  background: rgba(102, 99, 253, 0.08);
+  border-radius: 0 10px 10px 0;
+  padding: 12px 16px !important;
+}
+
+/* Crisp framed code blocks & tables */
+affine-code .affine-code-block-container {
+  border-radius: 12px !important;
+  border: 1px solid var(--affine-border-color) !important;
+}
+
+/* Wider, cleaner doc reading column on desktop */
+.affine-page-root-block-container {
+  --affine-editor-width: 900px;
 }
