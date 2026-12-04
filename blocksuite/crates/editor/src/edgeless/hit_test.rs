@@ -113,6 +113,9 @@ pub struct EdgelessAuthoringState {
     pub custom_color_hex: String,
     pub custom_color_editing: bool,
     pub hovered_note_slice: Option<(String, usize)>,
+    /// The note whose slicer `K` or `-` turned on. Any other selection turns it off.
+    pub note_slicer: Option<String>,
+    pub link_picker: Option<super::LinkPicker>,
     pub(super) image_ids: BTreeSet<String>,
     pub hovered_item: Option<String>,
     /// Display positions of stationary siblings in an auto-laid-out tree during a drag.
@@ -147,6 +150,8 @@ impl Default for EdgelessAuthoringState {
             custom_color_hex: String::new(),
             custom_color_editing: false,
             hovered_note_slice: None,
+            note_slicer: None,
+            link_picker: None,
             image_ids: BTreeSet::new(),
             hovered_item: None,
             stationary_mindmap_nodes: Vec::new(),
@@ -536,7 +541,8 @@ impl EdgelessAuthoringState {
                 | EdgelessGesture::CreateConnector { .. }
                 | EdgelessGesture::DragConnectorEndpoint { .. }
                 | EdgelessGesture::QuickConnect { .. }
-                | EdgelessGesture::DrawStroke { .. } => Some(CursorStyle::Crosshair),
+                | EdgelessGesture::DrawStroke { .. }
+                | EdgelessGesture::Erase { .. } => Some(CursorStyle::Crosshair),
                 EdgelessGesture::Marquee { .. } | EdgelessGesture::SelectLabelText { .. } => None,
             };
         }

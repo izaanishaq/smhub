@@ -80,6 +80,7 @@ impl PlaygroundView {
             EdgelessGesture::Marquee { .. } | EdgelessGesture::SelectLabelText { .. } => {
                 cx.notify();
             }
+            EdgelessGesture::Erase { targets, .. } => self.edgeless_commit_erase(targets, cx),
             EdgelessGesture::DragSelection {
                 start_world,
                 current_world,
@@ -141,68 +142,7 @@ impl PlaygroundView {
                             )?;
                         }
                         for item in &initial {
-                            let new_xywh = [
-                                item.rect.x as f64 + dx,
-                                item.rect.y as f64 + dy,
-                                item.rect.w as f64,
-                                item.rect.h as f64,
-                            ];
-                            if item.kind.is_block() {
-                                page.set_block_xywh(&item.id, new_xywh, now_ms)?;
-                            } else if item.kind == SpatialItemKind::Connector {
-                                if let Some(surface_id) = &item.surface_id {
-                                    if let Some((None, Some([sx, sy]))) = &item.connector_source {
-                                        page.set_surface_element_field(
-                                            surface_id,
-                                            &item.id,
-                                            "source",
-                                            SessionValue::Any(
-                                                ConnectorEndpointSpec::point(sx + dx, sy + dy)
-                                                    .to_any(),
-                                            ),
-                                            now_ms,
-                                        )?;
-                                    }
-                                    if let Some((None, Some([tx, ty]))) = &item.connector_target {
-                                        page.set_surface_element_field(
-                                            surface_id,
-                                            &item.id,
-                                            "target",
-                                            SessionValue::Any(
-                                                ConnectorEndpointSpec::point(tx + dx, ty + dy)
-                                                    .to_any(),
-                                            ),
-                                            now_ms,
-                                        )?;
-                                    }
-                                    if let Some([lx, ly, lw, lh]) = item.connector_label_xywh {
-                                        page.set_surface_element_field(
-                                            surface_id,
-                                            &item.id,
-                                            "labelXYWH",
-                                            SessionValue::Any(map_array_any(vec![
-                                                Any::Float64((lx + dx).into()),
-                                                Any::Float64((ly + dy).into()),
-                                                Any::Float64(lw.into()),
-                                                Any::Float64(lh.into()),
-                                            ])),
-                                            now_ms,
-                                        )?;
-                                    }
-                                }
-                            } else if item.kind == SpatialItemKind::Group {
-                                // Groups derive bounds from their children; never write synthetic xywh.
-                            } else if let Some(surface_id) = &item.surface_id {
-                                page.set_surface_element_field(
-                                    surface_id,
-                                    &item.id,
-                                    "xywh",
-                                    SessionValue::Any(Any::String(PageDocSession::format_xywh(
-                                        new_xywh,
-                                    ))),
-                                    now_ms,
-                                )?;
-                            }
+                            super::gestures::write_item_delta(page, item, (dx, dy), now_ms)?;
                         }
                         for (frame_id, add_ids, remove_ids) in &frame_updates {
                             page.update_frame_child_element_ids(

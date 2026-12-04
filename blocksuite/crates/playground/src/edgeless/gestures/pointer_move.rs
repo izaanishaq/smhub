@@ -7,9 +7,9 @@ use ui::{Bounds, Context, MouseMoveEvent, Window};
 use crate::{PlaygroundView, editor_session::DocumentSelection};
 
 use super::{
-    EdgelessGesture, EdgelessTool, NOTE_CARD_PADDING, SpatialItemKind,
-    compute_drag_selection_snap_delta, constrain_shift_drag, hit_test_note_slice_gap,
-    normalized_rect, rotate_point_around,
+    ERASER_TRAIL_POINTS, EdgelessGesture, EdgelessTool, NOTE_CARD_PADDING, SpatialItemKind,
+    compute_drag_selection_snap_delta, constrain_shift_drag, eraser_step_hits,
+    hit_test_note_slice_gap, normalized_rect, rotate_point_around,
 };
 
 impl PlaygroundView {
@@ -313,6 +313,21 @@ impl PlaygroundView {
                     cx.notify();
                 }
             }
+            Some(EdgelessGesture::Erase {
+                trail_world,
+                targets,
+            }) => {
+                let prev = trail_world.last().copied().unwrap_or((wx, wy));
+                for item in self.edgeless.authoring.painted_items.iter() {
+                    if !targets.contains(&item.id) && eraser_step_hits(item, prev, (wx, wy)) {
+                        targets.push(item.id.clone());
+                    }
+                }
+                trail_world.push((wx, wy));
+                let excess = trail_world.len().saturating_sub(ERASER_TRAIL_POINTS);
+                trail_world.drain(..excess);
+                cx.notify();
+            }
             Some(EdgelessGesture::SelectLabelText { .. }) | None => {}
         }
 
@@ -349,6 +364,7 @@ impl PlaygroundView {
             && let Some(single) = self.edgeless.authoring.single_selected()
             && single.kind == SpatialItemKind::Note
             && !single.locked
+            && self.edgeless.authoring.note_slicer.as_deref() == Some(single.id.as_str())
             && let Some(layout) = self.edgeless.cached_block_layout(&single.id, true)
         {
             hit_test_note_slice_gap(

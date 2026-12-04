@@ -6,11 +6,14 @@ mod camera;
 mod canvas;
 mod canvas_paint;
 mod element_toolbar;
+mod eraser;
 mod frame_membership;
 mod geometry;
 mod gesture_state;
 mod hit_test;
 mod label_editor;
+mod link_picker;
+mod mindmap_nav;
 mod note_slicer;
 mod order;
 mod overlay;
@@ -51,6 +54,7 @@ pub use element_toolbar::{
     parse_custom_hex_color, shape_text_color_for_fill, summarize_element_toolbar,
     sync_selection_from_snapshot,
 };
+pub use eraser::{ERASER_TRAIL_POINTS, eraser_step_hits};
 pub use frame_membership::{
     compute_frame_membership_updates, find_frame_containing_point, hovered_frame_for_drag,
 };
@@ -66,6 +70,8 @@ pub use label_editor::{
     EdgelessInlineEdit, EdgelessLabelEditor, LabelSplice, LabelTarget, ShapeTextStyle,
     label_editor_screen_box, utf16_len, utf16_to_byte,
 };
+pub use link_picker::{EdgelessLinkPickerHost, LINK_PICKER_LIMIT, LinkPicker, build_link_picker};
+pub use mindmap_nav::{ArrowKey, mindmap_arrow_target};
 pub use note_slicer::{
     NoteSliceBoundary, build_note_slicer_overlay, compute_note_slice_boundary,
     hit_test_note_slice_gap,

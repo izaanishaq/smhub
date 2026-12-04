@@ -114,6 +114,12 @@ pub enum EdgelessGesture {
     SelectLabelText {
         anchor_utf16: usize,
     },
+    /// Eraser drag: the recent pointer trail and the unlocked items it crossed, in hit order.
+    /// The release deletes the items in one undo step; `Escape` drops the gesture.
+    Erase {
+        trail_world: Vec<(f32, f32)>,
+        targets: Vec<String>,
+    },
 }
 
 /// Live geometry override applied during an active drag/resize/rotate gesture before commit.

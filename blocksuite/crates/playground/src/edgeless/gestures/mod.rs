@@ -1,20 +1,29 @@
 //! Pointer down/move gesture state machine for Edgeless selection, drag, resize, rotate, and tool creation.
 
+mod keys;
 mod note_header;
 mod pointer_move;
 #[cfg(test)]
 mod tests;
+mod tools;
 
+use blocksuite_playground_doc::read::{
+    BlockContent, PageSnapshot, SurfaceElementKind, SurfaceMindmap,
+};
 use ui::{Context, MouseDownEvent, Window};
 
 use crate::PlaygroundView;
 
 use super::{
-    EdgelessGesture, EdgelessTool, HandleKind, NOTE_CARD_PADDING, SpatialItemKind,
-    compute_drag_selection_snap_delta, constrain_shift_drag, hit_test_note_slice_gap,
-    normalized_rect, note_collapse, note_collapsed_height, note_scale, prop_bool,
-    rotate_point_around,
+    ArrowKey, DragItemInitial, ERASER_TRAIL_POINTS, EdgelessGesture, EdgelessLinkPickerHost,
+    EdgelessTool, HandleKind, LINK_PICKER_LIMIT, LinkPicker, NOTE_CARD_PADDING, SpatialItemInfo,
+    SpatialItemKind, build_link_picker, compute_drag_selection_snap_delta, constrain_shift_drag,
+    eraser_step_hits, hit_test_note_slice_gap, mindmap_arrow_target, next_index_after,
+    next_spatial_index, normalized_rect, note_collapse, note_collapsed_height, note_scale,
+    prop_bool, rotate_point_around,
 };
+
+pub(super) use tools::{with_link_picker, write_item_delta};
 
 impl PlaygroundView {
     pub(crate) fn on_edgeless_canvas_press(
@@ -50,6 +59,8 @@ impl PlaygroundView {
             cx.notify();
         }
         self.edgeless.authoring.hovered_note_slice = None;
+        self.edgeless.authoring.note_slicer = None;
+        self.edgeless.authoring.link_picker = None;
         self.edgeless.authoring.quick_connect_hover = None;
         if self.doc_panel_tab.is_some() {
             self.doc_panel_tab = None;
@@ -413,7 +424,34 @@ impl PlaygroundView {
             EdgelessTool::Text => {
                 self.create_edgeless_text_at(wx, wy, window, cx);
             }
-            EdgelessTool::Hand | EdgelessTool::Present => {}
+            EdgelessTool::Eraser => {
+                self.edgeless.authoring.gesture = Some(EdgelessGesture::Erase {
+                    trail_world: vec![(wx, wy)],
+                    targets: Vec::new(),
+                });
+                cx.notify();
+            }
+            EdgelessTool::Mindmap(style) => {
+                self.edgeless_place_mindmap(style, (wx, wy), window, cx);
+            }
+            EdgelessTool::Hand | EdgelessTool::Link | EdgelessTool::Present => {}
         }
     }
+}
+
+/// The mind map element that has `node_id` among its nodes.
+fn mindmap_of<'a>(snapshot: &'a PageSnapshot, node_id: &str) -> Option<&'a SurfaceMindmap> {
+    snapshot
+        .root
+        .as_ref()?
+        .walk()
+        .find_map(|node| match &node.content {
+            BlockContent::Surface { elements, .. } => {
+                elements.iter().find_map(|el| match &el.kind {
+                    SurfaceElementKind::Mindmap(mm) if mm.nodes.contains_key(node_id) => Some(mm),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
 }

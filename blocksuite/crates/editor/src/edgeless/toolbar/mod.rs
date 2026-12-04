@@ -1,9 +1,11 @@
 //! Screen-space Edgeless authoring toolbar, shape picker popover, and zoom controls.
 
+mod mindmap_menu;
 mod motion;
 mod presets;
 mod zoom_bar;
 
+use blocksuite_playground_doc::read::MindmapStyle;
 use ui::{
     AnyElement, Context, MouseButton, PathBuilder, Window, canvas, div, point, prelude::*, px,
 };
@@ -107,14 +109,28 @@ pub enum EdgelessTool {
     Connector,
     Brush,
     Highlighter,
+    Eraser,
     Text,
     Frame,
+    /// Places a mind map of this style at the next canvas press.
+    Mindmap(MindmapStyle),
+    /// Opens the linked document picker. It never stays the active tool.
+    Link,
     Present,
 }
 
 impl EdgelessTool {
     pub fn is_shape(self) -> bool {
         matches!(self, Self::Shape(_))
+    }
+
+    /// Whether `self` lights the toolbar button of `button`. Shape and mind map buttons stay lit
+    /// for every preset.
+    fn lights(self, button: Self) -> bool {
+        match (self, button) {
+            (Self::Shape(_), Self::Shape(_)) | (Self::Mindmap(_), Self::Mindmap(_)) => true,
+            (a, b) => a == b,
+        }
     }
 }
 
@@ -137,8 +153,9 @@ const BTN_SIZE: f32 = 28.0;
 const PRESENT_WIDTH: f32 = 36.0;
 const BTN_RADIUS: f32 = 4.0;
 const BTN_GAP: f32 = 2.0;
-const TOOLS_PER_COMPACT_ROW: usize = 5;
-const TOOL_COUNT: usize = 10;
+const TOOL_COUNT: usize = 13;
+/// Rows the toolbar wraps into before its buttons shrink.
+const MAX_TOOL_ROWS: usize = 3;
 
 struct ToolbarLayout {
     left: f32,
@@ -149,25 +166,33 @@ struct ToolbarLayout {
 }
 
 impl ToolbarLayout {
+    /// One row when every tool fits, else the fewest rows whose full-size buttons fit, else
+    /// `MAX_TOOL_ROWS` rows of smaller buttons.
     fn for_viewport(viewport_width: f32) -> Self {
         let available = (viewport_width - 2.0 * BAR_INSET - 2.0 * BAR_INNER_INSET).max(0.0);
-        let single_row = (TOOL_COUNT - 1) as f32 * BTN_SIZE + PRESENT_WIDTH;
-        let (tools_per_row, button_gap, button_scale, height) = if available >= single_row {
-            let gap = ((available - single_row) / (TOOL_COUNT - 1) as f32).min(BTN_GAP);
-            (TOOL_COUNT, gap, 1.0, BTN_SIZE)
+        let buttons_width = |tools: usize| (tools - 1) as f32 * BTN_SIZE + PRESENT_WIDTH;
+        let row_width = |tools: usize| buttons_width(tools) + (tools - 1) as f32 * BTN_GAP;
+        let (rows, button_gap, button_scale) = if available >= buttons_width(TOOL_COUNT) {
+            let gap =
+                ((available - buttons_width(TOOL_COUNT)) / (TOOL_COUNT - 1) as f32).min(BTN_GAP);
+            (1, gap, 1.0)
+        } else if let Some(rows) =
+            (2..=MAX_TOOL_ROWS).find(|&rows| row_width(TOOL_COUNT.div_ceil(rows)) <= available)
+        {
+            (rows, BTN_GAP, 1.0)
         } else {
-            let compact_row = (TOOLS_PER_COMPACT_ROW - 1) as f32 * BTN_SIZE + PRESENT_WIDTH;
-            let gap = BTN_GAP.min(available / (2 * TOOLS_PER_COMPACT_ROW) as f32);
-            let scale =
-                ((available - (TOOLS_PER_COMPACT_ROW - 1) as f32 * gap) / compact_row).min(1.0);
-            (TOOLS_PER_COMPACT_ROW, gap, scale, 2.0 * BTN_SIZE + BTN_GAP)
+            let tools = TOOL_COUNT.div_ceil(MAX_TOOL_ROWS);
+            let gap = BTN_GAP.min(available / (2 * tools) as f32);
+            let scale = ((available - (tools - 1) as f32 * gap) / buttons_width(tools)).min(1.0);
+            (MAX_TOOL_ROWS, gap, scale)
         };
-        let width = ((tools_per_row - 1) as f32 * BTN_SIZE + PRESENT_WIDTH) * button_scale
+        let tools_per_row = TOOL_COUNT.div_ceil(rows);
+        let width = buttons_width(tools_per_row) * button_scale
             + (tools_per_row - 1) as f32 * button_gap
             + 2.0 * BAR_INNER_INSET;
         Self {
             left: ((viewport_width - width) * 0.5).round().max(BAR_INSET),
-            height: height + 2.0 * BAR_INNER_INSET,
+            height: rows as f32 * BTN_SIZE + (rows - 1) as f32 * BTN_GAP + 2.0 * BAR_INNER_INSET,
             button_gap,
             button_scale,
             tools_per_row,
@@ -247,6 +272,7 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             "BrushIcon",
             EdgelessTool::Highlighter,
         ),
+        ("edgeless-tool-eraser", "eraser", "", EdgelessTool::Eraser),
         (
             "edgeless-tool-text",
             "text",
@@ -259,6 +285,13 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             "FrameIcon",
             EdgelessTool::Frame,
         ),
+        (
+            "edgeless-tool-mindmap",
+            "mindmap",
+            "MindmapIcon",
+            EdgelessTool::Mindmap(MindmapStyle::One),
+        ),
+        ("edgeless-tool-link", "link", "LinkIcon", EdgelessTool::Link),
         (
             "edgeless-tool-present",
             "present",
@@ -288,14 +321,11 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         .snapshot("chrome.edgeless_toolbar", Some(EDGELESS_VIEWPORT_ID));
 
     for (idx, (el_id, snap_suffix, icon_name, target_tool)) in tools.into_iter().enumerate() {
-        if idx == layout.tools_per_row {
+        if idx > 0 && idx % layout.tools_per_row == 0 {
             bar = bar.child(tool_row);
             tool_row = row();
         }
-        let active = match (tool, target_tool) {
-            (EdgelessTool::Shape(_), EdgelessTool::Shape(_)) => true,
-            (a, b) => a == b,
-        };
+        let active = tool.lights(target_tool);
         let is_present = target_tool == EdgelessTool::Present;
         let button_width = if is_present { PRESENT_WIDTH } else { BTN_SIZE } * layout.button_scale;
         let target = ChromeHoverTarget::Tool(idx);
@@ -327,6 +357,10 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
                             }
                             EdgelessTool::Shape(this.edgeless_active_shape_type())
                         }
+                        EdgelessTool::Mindmap(_) => match this.edgeless_active_tool() {
+                            EdgelessTool::Mindmap(_) => EdgelessTool::Select,
+                            _ => EdgelessTool::Mindmap(MindmapStyle::One),
+                        },
                         other => other,
                     };
                     this.edgeless_select_tool(chosen, window, cx);
@@ -342,7 +376,11 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        IconPaint::named(icon_name).paint(bounds, icon_color, window, cx);
+                        if icon_name.is_empty() {
+                            paint_eraser_icon(bounds, icon_color, window);
+                        } else {
+                            IconPaint::named(icon_name).paint(bounds, icon_color, window, cx);
+                        }
                     },
                 )
                 .size(px(18.0_f32.min(button_width)))
@@ -397,6 +435,18 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
             cx,
         )
     });
+
+    let mindmap_sub = match tool {
+        EdgelessTool::Mindmap(style) => Some(mindmap_menu::build_mindmap_menu(
+            style,
+            viewport_width,
+            target_bottom,
+            palette,
+            shadows.clone(),
+            cx,
+        )),
+        _ => None,
+    };
 
     let shape_sub = shape_picker_state.map(|picker| {
         const SLIDE_OFFSET_PX: f32 = 12.0;
@@ -535,9 +585,34 @@ pub fn build_edgeless_toolbar<V: EdgelessToolbarHost>(
         .child(chrome_viewport_probe(&motion))
         .children(brush_sub)
         .children(shape_sub)
+        .children(mindmap_sub)
         .child(bar)
         .child(toolbar_tooltip)
         .into_any_element()
+}
+
+/// BlockSuite `EdgelessEraserLightIcon` silhouette: a slanted eraser body over its band.
+fn paint_eraser_icon(bounds: ui::Bounds<ui::Pixels>, color: ui::Hsla, window: &mut Window) {
+    let s = f32::from(bounds.size.width) / 24.0;
+    let at = |x: f32, y: f32| point(bounds.origin.x + px(x * s), bounds.origin.y + px(y * s));
+    let mut body = PathBuilder::stroke(px(1.5 * s));
+    body.move_to(at(13.5, 4.0));
+    body.line_to(at(20.0, 10.5));
+    body.line_to(at(11.0, 19.5));
+    body.line_to(at(6.5, 19.5));
+    body.line_to(at(4.0, 17.0));
+    body.close();
+    let mut band = PathBuilder::stroke(px(1.5 * s));
+    band.move_to(at(8.5, 9.0));
+    band.line_to(at(15.0, 15.5));
+    let mut floor = PathBuilder::stroke(px(1.5 * s));
+    floor.move_to(at(11.0, 19.5));
+    floor.line_to(at(20.0, 19.5));
+    for builder in [body, band, floor] {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    }
 }
 
 fn paint_ellipse_icon(bounds: ui::Bounds<ui::Pixels>, color: ui::Hsla, window: &mut Window) {
@@ -668,8 +743,8 @@ mod tests {
     }
 
     #[test]
-    fn creation_toolbar_fits_and_stacks_with_zoom_at_narrow_widths() {
-        const TOOLS: [&str; 10] = [
+    fn creation_toolbar_wraps_thirteen_full_size_tools_and_stacks_with_zoom_at_narrow_widths() {
+        const TOOLS: [&str; TOOL_COUNT] = [
             "select",
             "hand",
             "note",
@@ -677,11 +752,14 @@ mod tests {
             "connector",
             "brush",
             "highlighter",
+            "eraser",
             "text",
             "frame",
+            "mindmap",
+            "link",
             "present",
         ];
-        for width in [160, 226, 260, 311, 312, 320, 800] {
+        for width in [160, 179, 180, 226, 239, 240, 320, 395, 396, 800] {
             let platform = HeadlessPlatform::new(width, 240, 1.0);
             let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
                 crate::register_bundled_fonts(cx).unwrap();
@@ -712,13 +790,24 @@ mod tests {
                                 bounds.x + bounds.width <= width as f32 - 8.0,
                                 "{width}: {tool} at {bounds:?}"
                             );
+                            // 13 tools fit one row from 396 px, two rows of 7 from 240 px,
+                            // and three rows of 5 below that.
+                            let per_row = match width {
+                                396.. => 13,
+                                240.. => 7,
+                                _ => 5,
+                            };
                             assert_eq!(
                                 bounds.y,
-                                bar.y + 4.0 + if width < 312 && index >= 5 { 30.0 } else { 0.0 },
+                                bar.y + 4.0 + (index / per_row) as f32 * 30.0,
                                 "{width}: {tool}"
                             );
+                            if width >= 180 {
+                                let full = if tool == "present" { 36.0 } else { 28.0 };
+                                assert_eq!((bounds.width, bounds.height), (full, 28.0), "{width}");
+                            }
                         }
-                        if width <= 320 {
+                        if width <= 396 {
                             assert!(
                                 zoom.y + zoom.height <= bar.y,
                                 "{width}: zoom overlaps tools"

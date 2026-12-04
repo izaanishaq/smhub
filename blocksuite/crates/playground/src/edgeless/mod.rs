@@ -32,6 +32,8 @@ mod edgeless_toolbar_interop_tests;
 mod edgeless_toolbar_polish_tests;
 #[cfg(test)]
 mod edgeless_toolbar_tests;
+#[cfg(test)]
+mod edgeless_tools_hotkeys_tests;
 mod element_toolbar;
 mod element_toolbar_actions;
 mod element_toolbar_color;

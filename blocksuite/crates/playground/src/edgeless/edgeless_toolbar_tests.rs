@@ -606,7 +606,7 @@ fn edgeless_brush_panel_quick_connect_mindmap_remote_and_note_slicer() {
     assert!(audit_frame_snapshot(&snap).is_empty());
     maybe_save_png(&app, win, "after-quick-connect-light.png");
 
-    // 3. Note shadow + displayMode + hover-triggered note-slicer splits Note in 1 undo step.
+    // 3. Note shadow + displayMode + the turned-on note slicer splits a Note in 1 undo step.
     app.update(|cx| {
         win.update(cx, |v, _, cx| {
             v.edgeless_set_selection(["note-main".into()], cx);
@@ -614,6 +614,7 @@ fn edgeless_brush_panel_quick_connect_mindmap_remote_and_note_slicer() {
                 EdgelessElementAction::SetNoteShadow("--affine-note-shadow-sticker".into()),
                 cx,
             );
+            v.edgeless.authoring.note_slicer = Some("note-main".into());
         })
     })
     .unwrap();

@@ -74,7 +74,7 @@ pub(super) struct ToolButtonSpec {
 }
 
 /// Ordered creation-bar tool specs matching BlockSuite 0.27.5.
-pub(super) const TOOL_SPECS: [ToolButtonSpec; 10] = [
+pub(super) const TOOL_SPECS: [ToolButtonSpec; super::TOOL_COUNT] = [
     ToolButtonSpec {
         id: "select",
         label: "Select",
@@ -111,6 +111,11 @@ pub(super) const TOOL_SPECS: [ToolButtonSpec; 10] = [
         shortcut: Some("Shift+P"),
     },
     ToolButtonSpec {
+        id: "eraser",
+        label: "Eraser",
+        shortcut: Some("E"),
+    },
+    ToolButtonSpec {
         id: "text",
         label: "Text",
         shortcut: Some("T"),
@@ -119,6 +124,16 @@ pub(super) const TOOL_SPECS: [ToolButtonSpec; 10] = [
         id: "frame",
         label: "Frame",
         shortcut: Some("F"),
+    },
+    ToolButtonSpec {
+        id: "mindmap",
+        label: "Others",
+        shortcut: None,
+    },
+    ToolButtonSpec {
+        id: "link",
+        label: "Link",
+        shortcut: Some("@"),
     },
     ToolButtonSpec {
         id: "present",

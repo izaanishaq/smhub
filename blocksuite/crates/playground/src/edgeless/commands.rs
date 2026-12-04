@@ -122,6 +122,10 @@ impl PlaygroundView {
             self.toggle_presentation(window, cx);
             return;
         }
+        if tool == EdgelessTool::Link {
+            self.edgeless_open_link_picker(cx);
+            return;
+        }
         if self.edgeless_readonly {
             return;
         }
@@ -175,6 +179,7 @@ impl PlaygroundView {
             self.edgeless.authoring.selection = next;
             self.dismiss_edgeless_element_popovers();
             self.edgeless.authoring.hovered_note_slice = None;
+            self.edgeless.authoring.note_slicer = None;
         }
         cx.notify();
     }
@@ -277,6 +282,9 @@ impl PlaygroundView {
         // The `Create linked doc` title dialog takes the keys of the canvas while it is open.
         if self.overlays.linked_doc_title_prompt().is_some() {
             return self.overlay_key_down(e, window, cx);
+        }
+        if self.edgeless.authoring.link_picker.is_some() {
+            return self.edgeless_link_picker_key_down(e, window, cx);
         }
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
@@ -504,6 +512,9 @@ impl PlaygroundView {
         }
 
         // 3. Canvas-level shortcuts when not inline-editing.
+        if let Some(consumed) = self.edgeless_tool_key_down(e, window, cx) {
+            return consumed;
+        }
         let plain = !cmd && !m.alt && !m.control;
         let plain_no_shift = plain && !m.shift;
         match key {
@@ -727,14 +738,6 @@ impl PlaygroundView {
             }
             "backspace" | "delete" => {
                 self.edgeless_delete_selection(cx);
-                return true;
-            }
-            "[" if plain_no_shift => {
-                self.edgeless_reorder_selection(false, cx);
-                return true;
-            }
-            "]" if plain_no_shift => {
-                self.edgeless_reorder_selection(true, cx);
                 return true;
             }
             "z" if cmd => {

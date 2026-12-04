@@ -150,28 +150,33 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, Vec<FlowRect>)> {
         self.sync_element_panel(viewport);
-        if self.edgeless_readonly
-            || self.form_factor == FormFactor::Phone
-            || self.edgeless.drag_pan_anchor.is_some()
-        {
+        if self.edgeless_readonly {
             return None;
         }
-        let snapshot = self.snapshot.as_ref()?;
-        let more_doc_actions = self.edgeless_more_doc_actions(snapshot, window);
-        super::build_edgeless_element_toolbar(
-            snapshot,
-            &self.edgeless.authoring,
-            self.edgeless.camera,
-            f32::from(viewport.width),
-            f32::from(viewport.height),
-            self.edgeless_element_color_picker(),
-            palette,
-            self.theme,
-            |source_id| self.can_download_blob(source_id),
-            more_doc_actions,
-            window,
-            cx,
-        )
+        let picker = self.edgeless_link_picker_layer(viewport, palette, cx);
+        let toolbar = self
+            .snapshot
+            .as_ref()
+            .filter(|_| {
+                self.form_factor != FormFactor::Phone && self.edgeless.drag_pan_anchor.is_none()
+            })
+            .and_then(|snapshot| {
+                super::build_edgeless_element_toolbar(
+                    snapshot,
+                    &self.edgeless.authoring,
+                    self.edgeless.camera,
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                    self.edgeless_element_color_picker(),
+                    palette,
+                    self.theme,
+                    |source_id| self.can_download_blob(source_id),
+                    self.edgeless_more_doc_actions(snapshot, window),
+                    window,
+                    cx,
+                )
+            });
+        super::gestures::with_link_picker(toolbar, picker)
     }
 
     fn open_edgeless_linked_doc(
