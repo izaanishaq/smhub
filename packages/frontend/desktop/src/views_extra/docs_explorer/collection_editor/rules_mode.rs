@@ -10,13 +10,13 @@ use ui_tokens::icons;
 
 use super::{
     BAR_HEIGHT, EditorCx, FOOTER_HEIGHT, ROW_HEIGHT, TAB_ROW_HEIGHT, action_buttons, doc_row,
-    empty_state, filter_bar, filter_menu, mode_switch, virtual_rows,
+    empty_state, filter_bar, filter_menu, mode_switch, virtual_rows_with_leading,
 };
 use super::{button, button_with_fill};
 use crate::{DesktopFlexExt as _, doc_store::DesktopDocStore, state::CollectionEditor};
 
 /// The height of the empty state in the preview (`RulesEmpty`).
-const EMPTY_HEIGHT: f32 = 300.0;
+pub(super) const EMPTY_HEIGHT: f32 = 300.0;
 
 /// Returns the dialog body and the open menu.
 pub(super) fn render(
@@ -358,17 +358,12 @@ fn preview(
 ) -> ui::Stateful<Div> {
     let palette = ecx.palette;
     let allowed = &editor.value.allow_list;
-    let (list, head) = if filtered.is_empty() {
-        let mut heights = vec![ROW_HEIGHT; allowed.len() + 2];
-        heights[0] = EMPTY_HEIGHT;
-        (VirtualList::variable(heights), 1)
+    let (head, leading_height) = if filtered.is_empty() {
+        (1, EMPTY_HEIGHT)
     } else {
-        let head = filtered.len();
-        (
-            VirtualList::fixed(head + 1 + allowed.len(), ROW_HEIGHT),
-            head,
-        )
+        (filtered.len(), 0.0)
     };
+    let list = VirtualList::fixed(filtered.len() + 1 + allowed.len(), ROW_HEIGHT);
     let no_rules = editor.value.filters.is_empty();
     let doc = |id: &str| {
         store.get_doc(id).map_or_else(
@@ -380,9 +375,10 @@ fn preview(
             },
         )
     };
-    virtual_rows(
+    virtual_rows_with_leading(
         "desktop.collection_editor.preview_list",
         list,
+        leading_height,
         height,
         (&ecx.view, true),
         app,

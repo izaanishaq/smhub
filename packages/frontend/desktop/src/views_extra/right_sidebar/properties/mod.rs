@@ -8,6 +8,7 @@ mod menu_scroll;
 mod property_input;
 mod row_order;
 mod tag_input;
+mod visibility_menu;
 
 use std::{
     cell::{Cell, RefCell},

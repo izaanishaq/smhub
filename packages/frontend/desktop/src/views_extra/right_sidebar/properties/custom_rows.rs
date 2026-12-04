@@ -17,17 +17,11 @@ use super::{
     row_order::{Builtin, OrderedRow, RenderedRow},
 };
 
-const KINDS: [(&str, &str, IconDef); 4] = [
+pub(super) const KINDS: [(&str, &str, IconDef); 4] = [
     ("text", "Text", icons::TEXT),
     ("number", "Number", icons::NUMBER),
     ("checkbox", "Checkbox", icons::CHECKBOX_CHECKED_LINEAR),
     ("date", "Date", icons::DATE_TIME),
-];
-
-const VISIBILITY: [(&str, &str, IconDef); 3] = [
-    ("always-show", "Always show", icons::VIEW),
-    ("hide-when-empty", "Hide when empty", icons::INVISIBLE),
-    ("always-hide", "Always hide", icons::INVISIBLE),
 ];
 
 pub(super) fn builtin_icon(id: &str) -> IconDef {
@@ -43,7 +37,7 @@ pub(super) fn builtin_icon(id: &str) -> IconDef {
 }
 
 #[derive(Clone, PartialEq)]
-enum Menu {
+pub(super) enum Menu {
     Add,
     Edit(String),
     Delete(String),
@@ -51,18 +45,18 @@ enum Menu {
 }
 
 #[derive(Default)]
-struct Controls {
+pub(super) struct Controls {
     expanded: bool,
-    menu: Option<(Menu, PropertyFocusStop)>,
+    pub(super) menu: Option<(Menu, PropertyFocusStop)>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Row<'a> {
     pub(super) info: &'a DocCustomPropertyInfoRow,
     value: &'a str,
-    label: &'a str,
-    kind: &'static str,
-    icon: IconDef,
+    pub(super) label: &'a str,
+    pub(super) kind: &'static str,
+    pub(super) icon: IconDef,
 }
 
 impl Row<'_> {
@@ -75,12 +69,12 @@ impl Row<'_> {
     }
 }
 
-struct Panel<'a> {
-    properties: &'a Properties,
-    controls: Entity<Controls>,
+pub(super) struct Panel<'a> {
+    pub(super) properties: &'a Properties,
+    pub(super) controls: Entity<Controls>,
     stops: &'a mut Vec<PropertyFocusStop>,
     window: &'a mut Window,
-    app: &'a mut App,
+    pub(super) app: &'a mut App,
 }
 
 impl Properties {
@@ -476,160 +470,7 @@ impl Panel<'_> {
         })
     }
 
-    fn add_menu(&mut self, rows: &[OrderedRow<'_>]) -> Div {
-        let input = self.input("create.name", "", "Property name", None, false);
-        let mut menu = self
-            .menu("create")
-            .child(input.clone())
-            .child(self.menu_label("Type"));
-        for (kind, label, glyph) in KINDS {
-            let (button, stop) = self.control(&format!("create.{kind}"), label, Some(glyph));
-            let controls = self.controls.clone();
-            let input = input.clone();
-            let shell = self.properties.shell.clone();
-            let doc = self.properties.doc.clone();
-            let workspace = self.properties.workspace.clone();
-            menu = menu.child(activate(button, stop, move |window, app| {
-                let name = input.read(app).text();
-                let name = if name.trim().is_empty() { label } else { &name };
-                let created = shell.update(app, |shell, cx| {
-                    if shell.state.store.active_workspace().id != workspace {
-                        return false;
-                    }
-                    let created = shell
-                        .state
-                        .store
-                        .create_custom_property(&doc, name, kind)
-                        .is_some();
-                    if created {
-                        shell.flush_persistence();
-                        cx.notify();
-                    }
-                    created
-                });
-                if created {
-                    close_menu(&controls, window, app);
-                }
-            }));
-        }
-        for row in rows.iter().copied().filter(|row| row.hidden()) {
-            let (id, label, icon) = match row {
-                OrderedRow::Custom(row) => (row.info.id.as_str(), row.label, row.icon),
-                OrderedRow::Builtin(row) => (row.id, row.label, builtin_icon(row.id)),
-            };
-            let (button, stop) = self.control(&format!("show.{id}"), label, Some(icon));
-            let controls = self.controls.clone();
-            let edit = self.edit(id);
-            menu = menu.child(activate(button, stop, move |window, app| {
-                edit(None, Some("always-show"), false, app);
-                close_menu(&controls, window, app);
-            }));
-        }
-        menu
-    }
-
-    fn edit_menu(&mut self, row: Row<'_>) -> Div {
-        let edit = self.edit(&row.info.id);
-        let field = self.input(
-            &format!("{}.edit.name", row.info.id),
-            row.label,
-            "Property name",
-            Some(Rc::new(move |value, app| {
-                edit(Some(&value), None, false, app)
-            })),
-            false,
-        );
-        let mut menu = self
-            .menu("edit")
-            .child(field)
-            .child(self.menu_label(&format!("Type  {}", row.kind)))
-            .child(self.menu_label("Visibility"));
-        for (mode, label, glyph) in VISIBILITY {
-            let selected = row.info.show.as_deref().unwrap_or("always-show") == mode;
-            let color = if selected {
-                self.properties.palette.accent
-            } else {
-                super::icon_secondary(self.properties.palette)
-            };
-            let (button, stop) =
-                self.control_with_icon(&format!("visibility.{mode}"), label, Some((glyph, color)));
-            let button = if selected {
-                button.child(div().flex_1()).child(icon(icons::DONE, color))
-            } else {
-                button
-            };
-            let controls = self.controls.clone();
-            let edit = self.edit(&row.info.id);
-            menu = menu.child(activate(button, stop, move |window, app| {
-                close_menu(&controls, window, app);
-                edit(None, Some(mode), false, app);
-            }));
-        }
-        let (button, stop) = self.control("delete", "Delete property", Some(icons::DELETE));
-        let controls = self.controls.clone();
-        let id = row.info.id.clone();
-        menu.child(activate(
-            button.text_color(self.properties.palette.danger),
-            stop,
-            move |window, app| {
-                controls.update(app, |state, cx| {
-                    if let Some((menu, anchor)) = &mut state.menu {
-                        anchor.handle.focus(window, cx);
-                        *menu = Menu::Delete(id.clone());
-                        cx.notify();
-                    }
-                });
-            },
-        ))
-    }
-
-    fn delete_menu(&mut self, row: Row<'_>) -> Div {
-        let (button, stop) = self.control("delete.confirm", "Delete property", Some(icons::DELETE));
-        let controls = self.controls.clone();
-        let edit = self.edit(&row.info.id);
-        let (cancel, cancel_stop) = self.control("delete.cancel", "Cancel", None);
-        let cancel_controls = controls.clone();
-        self.menu("delete")
-            .child(self.menu_label("Delete this property from all documents?"))
-            .child(activate(
-                button.text_color(self.properties.palette.danger),
-                stop,
-                move |window, app| {
-                    close_menu(&controls, window, app);
-                    edit(None, None, true, app);
-                },
-            ))
-            .child(activate(cancel, cancel_stop, move |window, app| {
-                close_menu(&cancel_controls, window, app);
-            }))
-    }
-
-    fn edit(
-        &self,
-        id: &str,
-    ) -> impl Fn(Option<&str>, Option<&str>, bool, &mut App) -> bool + use<> {
-        let shell = self.properties.shell.clone();
-        let workspace = self.properties.workspace.clone();
-        let doc = self.properties.doc.clone();
-        let property = id.to_owned();
-        move |name, visibility, delete, app| {
-            shell.update(app, |shell, cx| {
-                if shell.state.store.active_workspace().id == workspace
-                    && shell
-                        .state
-                        .store
-                        .edit_custom_property(&doc, &property, name, visibility, delete)
-                {
-                    shell.flush_persistence();
-                    cx.notify();
-                    return true;
-                }
-                false
-            })
-        }
-    }
-
-    fn input(
+    pub(super) fn input(
         &mut self,
         id: &str,
         text: &str,
@@ -656,7 +497,7 @@ impl Panel<'_> {
         field
     }
 
-    fn menu(&self, id: &str) -> Div {
+    pub(super) fn menu(&self, id: &str) -> Div {
         let palette = self.properties.palette;
         div()
             .w(px(220.0))
@@ -678,7 +519,7 @@ impl Panel<'_> {
             .bg(palette.bg_elevated)
     }
 
-    fn menu_label(&self, text: &str) -> Div {
+    pub(super) fn menu_label(&self, text: &str) -> Div {
         div()
             .px(px(8.0))
             .py(px(4.0))
@@ -687,22 +528,21 @@ impl Panel<'_> {
             .child(text.to_owned())
     }
 
-    fn control(
+    pub(super) fn control(
         &mut self,
         id: &str,
         label: &str,
         glyph: Option<IconDef>,
     ) -> (Stateful<Div>, PropertyFocusStop) {
+        let (control, focus) = self.control_row(id);
         let color = super::icon_secondary(self.properties.palette);
-        self.control_with_icon(id, label, glyph.map(|glyph| (glyph, color)))
+        let control = control
+            .children(glyph.map(|glyph| icon(glyph, color)))
+            .children((!label.is_empty()).then(|| div().truncate().child(label.to_owned())));
+        (control, focus)
     }
 
-    fn control_with_icon(
-        &mut self,
-        id: &str,
-        label: &str,
-        glyph: Option<(IconDef, ui::Hsla)>,
-    ) -> (Stateful<Div>, PropertyFocusStop) {
+    pub(super) fn control_row(&mut self, id: &str) -> (Stateful<Div>, PropertyFocusStop) {
         let focus = self
             .window
             .use_keyed_state(self.properties.custom_key(id), self.app, |_, cx| {
@@ -738,9 +578,7 @@ impl Panel<'_> {
                 ui::transparent_black()
             })
             .gap(px(6.0))
-            .child(focus.measure())
-            .children(glyph.map(|(glyph, color)| icon(glyph, color)))
-            .children((!label.is_empty()).then(|| div().truncate().child(label.to_owned())));
+            .child(focus.measure());
         control.style().justify_content = Some(ui::JustifyContent::FlexStart);
         (control, focus)
     }
@@ -765,7 +603,7 @@ pub(super) fn icon(glyph: IconDef, color: ui::Hsla) -> ui::Svg {
         .text_color(color)
 }
 
-fn close_menu(controls: &Entity<Controls>, window: &mut Window, app: &mut App) -> bool {
+pub(super) fn close_menu(controls: &Entity<Controls>, window: &mut Window, app: &mut App) -> bool {
     controls.update(app, |state, cx| {
         let Some((_, anchor)) = state.menu.take() else {
             return false;

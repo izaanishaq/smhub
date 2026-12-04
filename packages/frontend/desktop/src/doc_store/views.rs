@@ -7,7 +7,7 @@
 use std::{
     cell::{Cell, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock, TryLockError, Weak},
 };
 
 use affine_client::{
@@ -15,7 +15,7 @@ use affine_client::{
     domain::{CompiledCollection, FilterScope},
 };
 
-use affine_store::workspace_db::WorkspaceTag;
+use affine_store::workspace_db::{WorkspaceDb, WorkspaceTag};
 use blocksuite_editor::match_exact_substring_utf16;
 use ui_tokens::ThemeTokens;
 
@@ -401,6 +401,25 @@ impl DesktopDocStore {
             FolderForestState::Ready(forest) => Some(forest),
             FolderForestState::Unresolved => None,
         }
+    }
+
+    /// Refresh the property columns for filters in an unsaved collection.
+    pub(crate) fn sync_property_tables(&self) {
+        self.sync_custom_properties(true);
+    }
+
+    /// Read the connected workspace tables without waiting for its writer.
+    pub(crate) fn try_read_connected_property_db<T>(
+        &self,
+        read: impl FnOnce(&WorkspaceDb) -> T,
+    ) -> Option<T> {
+        let directory = self.derived.session_directory.as_ref()?.upgrade()?;
+        let guard = match directory.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(read(guard.db()))
     }
 
     /// The derived views of the current metadata and custom property revisions. A change to

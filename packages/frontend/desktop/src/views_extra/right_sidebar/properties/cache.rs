@@ -8,6 +8,7 @@
 
 use std::rc::Rc;
 
+use affine_client::WorkspaceSession;
 use affine_store::workspace_db::{
     DocCustomPropertyInfoRow, WorkspaceDb, WorkspaceDbTableName, YjsTableDoc,
 };
@@ -65,15 +66,47 @@ impl PanelCache {
     }
 
     fn rows(&mut self, store: &mut DesktopDocStore, doc: &str) -> CustomRows {
-        let key = rows_key(store);
-        if let (Some(key), Some((cached, rows))) = (key, &self.rows)
+        let workspace = store.active_workspace_idx;
+        let connected = store.saves_active_workspace();
+        let meta_rev = store.derived.meta_rev;
+        let key = |db: &WorkspaceDb| RowsKey {
+            workspace,
+            connected,
+            meta_rev,
+            definitions: table_revision(db, WorkspaceDbTableName::DocCustomPropertyInfo),
+            values: table_revision(db, WorkspaceDbTableName::DocProperties),
+        };
+        if !connected {
+            return self.resolve_rows(key(store.directory.db()), || {
+                store.custom_property_rows(doc)
+            });
+        }
+        // Read the key and rows under the same lock. A writer can change both tables.
+        if let Some(rows) = store.try_read_connected_property_db(|db| {
+            self.resolve_rows(key(db), || WorkspaceSession::custom_property_rows(db, doc))
+        }) {
+            return rows;
+        }
+        // The caller clears the cache when the document changes.
+        self.rows
+            .as_ref()
+            .filter(|(cached, _)| cached.workspace == workspace && cached.connected)
+            .map_or_else(|| Rc::from([]), |(_, rows)| Rc::clone(rows))
+    }
+
+    fn resolve_rows(
+        &mut self,
+        key: RowsKey,
+        read: impl FnOnce() -> Vec<(DocCustomPropertyInfoRow, String)>,
+    ) -> CustomRows {
+        if let Some((cached, rows)) = &self.rows
             && key == *cached
         {
             return Rc::clone(rows);
         }
-        let rows: CustomRows = store.custom_property_rows(doc).into();
+        let rows: CustomRows = read().into();
         self.builds.rows += 1;
-        self.rows = key.map(|key| (key, Rc::clone(&rows)));
+        self.rows = Some((key, Rc::clone(&rows)));
         rows
     }
 
@@ -99,30 +132,8 @@ impl PanelCache {
     }
 }
 
-/// The revision key of the rows, or `None` when the connected session cannot be read.
-fn rows_key(store: &mut DesktopDocStore) -> Option<RowsKey> {
-    let now = store.writer_now();
-    let (connected, (definitions, values)) = match store.with_session(now, |session| {
-        Ok(table_revisions(session.directory().lock_directory().db()))
-    }) {
-        Some(result) => (true, result.ok()?),
-        None => (false, table_revisions(store.directory.db())),
-    };
-    Some(RowsKey {
-        workspace: store.active_workspace_idx,
-        connected,
-        meta_rev: store.derived.meta_rev,
-        definitions,
-        values,
-    })
-}
-
-fn table_revisions(db: &WorkspaceDb) -> (Option<u64>, Option<u64>) {
-    let revision = |table| db.db_table(table).map(YjsTableDoc::revision);
-    (
-        revision(WorkspaceDbTableName::DocCustomPropertyInfo),
-        revision(WorkspaceDbTableName::DocProperties),
-    )
+fn table_revision(db: &WorkspaceDb, table: WorkspaceDbTableName) -> Option<u64> {
+    db.db_table(table).map(YjsTableDoc::revision)
 }
 
 #[cfg(test)]
@@ -265,6 +276,70 @@ mod tests {
     fn panel_cache_reuses_warm_reads_and_rebuilds_after_each_offline_edit() {
         let mut store = DesktopDocStore::seed_showcase("2026-12-04");
         check_edits(&mut store, "offline");
+    }
+
+    #[test]
+    fn panel_cache_reuses_only_the_same_document_while_the_directory_is_locked() {
+        use std::{
+            sync::{Arc, Mutex, mpsc},
+            thread,
+            time::Duration,
+        };
+
+        use affine_client::WorkspaceSession;
+
+        use crate::doc_store::SessionWriter;
+
+        let (mut state, sessions) =
+            DesktopAppState::open_local(&Default::default(), ThemeMode::Light, "2026-12-04", NOW)
+                .expect("workspace");
+        let store = &mut state.store;
+        let workspace = store.active_workspace().id.clone();
+        let (_, session) = sessions
+            .into_iter()
+            .find(|(id, _)| id == &workspace)
+            .expect("active session");
+        let directory = session.directory().shared_directory();
+        store.bind_writer(SessionWriter::new(
+            workspace,
+            Arc::new(Mutex::new(session)),
+            Default::default(),
+            NOW,
+        ));
+        let id = store
+            .create_custom_property(DOC, "Estimate", "number")
+            .expect("property");
+        assert!(store.set_custom_property_value(DOC, &id, "7"));
+
+        let mut cache = PanelCache::default();
+        let rows = cache.resolve(store, DOC).0;
+        let mut other = PanelCache::default();
+        other.resolve(store, DOC);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let update = thread::spawn(move || {
+            let mut guard = directory.lock().expect("directory");
+            locked_tx.send(()).expect("lock signal");
+            let _ = release_rx.recv_timeout(Duration::from_millis(80));
+            WorkspaceSession::set_custom_property_value_in(guard.db_mut(), DOC, &id, "42")
+                .expect("table update")
+                .expect("changed value");
+        });
+
+        locked_rx.recv().expect("directory held");
+        let start = ui::clock_now();
+        let warm = cache.resolve(store, DOC).0;
+        let elapsed = start.elapsed();
+        let different_doc = other.resolve(store, "doc-board").0;
+        let _ = release_tx.send(());
+        update.join().expect("writer");
+
+        assert!(elapsed < Duration::from_millis(5), "{elapsed:?}");
+        assert!(Rc::ptr_eq(&rows, &warm));
+        assert_eq!(warm[0].1, "7");
+        assert!(different_doc.is_empty());
+        assert_eq!(cache.resolve(store, DOC).0[0].1, "42");
+        assert_eq!(cache.builds.rows, 2);
     }
 
     #[test]

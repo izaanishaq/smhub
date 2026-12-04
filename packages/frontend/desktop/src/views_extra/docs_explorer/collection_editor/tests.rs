@@ -674,3 +674,79 @@ fn collection_editor_lists_build_again_only_when_a_revision_that_they_read_chang
         );
     }
 }
+
+#[test]
+fn draft_property_filter_reuses_five_frames_and_refreshes_after_a_table_write() {
+    use affine_client::WorkspaceSession;
+    use affine_store::directory::DocMode;
+
+    use super::EditorView;
+    use crate::doc_store::DesktopDocStore;
+
+    let today = "2026-12-03";
+    let mut store = DesktopDocStore::seed_showcase(today);
+    let memo = store.create_doc("Cache memo", DocMode::Page, None, 1_900_000_000_000);
+    let property = store
+        .create_custom_property(&memo, "Review state", "text")
+        .expect("property");
+    let record = WorkspaceCollection {
+        filters: vec![CollectionFilter {
+            kind: "property".into(),
+            key: property.clone(),
+            method: "is".into(),
+            value: Some("ready".into()),
+        }],
+        ..store.collection_record(RUST).expect("collection")
+    };
+    let mut view = EditorView::default();
+    let first = view.rules_match(&store, &record, today);
+    assert!(first.is_empty());
+    for _ in 0..5 {
+        assert!(Rc::ptr_eq(
+            &first,
+            &view.rules_match(&store, &record, today)
+        ));
+    }
+    assert_eq!(view.builds, 1);
+
+    WorkspaceSession::set_custom_property_value_in(
+        store.directory.db_mut(),
+        &memo,
+        &property,
+        "ready",
+    )
+    .expect("table update")
+    .expect("changed value");
+    assert_eq!(&*view.rules_match(&store, &record, today), &[memo]);
+    assert_eq!(view.builds, 2);
+}
+
+#[test]
+fn empty_preview_window_matches_variable_rows_at_the_boundary_and_end() {
+    use ui_kit::VirtualList;
+
+    use super::{ROW_HEIGHT, row_window, rules_mode::EMPTY_HEIGHT};
+
+    for allowed in [0, 1, 1024] {
+        let mut heights = vec![ROW_HEIGHT; allowed + 2];
+        heights[0] = EMPTY_HEIGHT;
+        let reference = VirtualList::variable(heights);
+        let fixed = VirtualList::fixed(allowed + 1, ROW_HEIGHT);
+        assert_eq!(
+            reference.total_height(),
+            EMPTY_HEIGHT + fixed.total_height()
+        );
+        for height in [0.0, 16.0, 200.0, 580.0] {
+            let max_offset = (reference.total_height() - height).max(0.0);
+            for offset in [0.0, 32.0, 551.5, 552.0, 552.5, max_offset] {
+                let offset = offset.min(max_offset);
+                let expected = reference.window(height, offset, 6.0 * ROW_HEIGHT);
+                assert_eq!(
+                    row_window(&fixed, EMPTY_HEIGHT, height, offset),
+                    (expected.visible_range, expected.leading_spacer),
+                    "allowed={allowed}, height={height}, offset={offset}"
+                );
+            }
+        }
+    }
+}

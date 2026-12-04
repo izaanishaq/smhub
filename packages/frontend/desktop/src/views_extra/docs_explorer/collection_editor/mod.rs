@@ -10,7 +10,7 @@ mod tests;
 
 use std::rc::Rc;
 
-use affine_client::domain::{CollectionRule, LocalCalendar};
+use affine_client::domain::LocalCalendar;
 use affine_store::workspace_db::{CollectionFilter, WorkspaceCollection};
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
@@ -110,10 +110,12 @@ struct ListRevision {
 }
 
 impl ListRevision {
-    fn of(store: &DesktopDocStore) -> Self {
-        // The views read the custom property tables again when a saved collection filters by
-        // a custom property, so that the key below is current.
-        store.views();
+    fn of(store: &DesktopDocStore, need_properties: bool) -> Self {
+        if need_properties {
+            store.sync_property_tables();
+        } else {
+            store.views();
+        }
         Self {
             workspace: store.active_workspace_idx,
             meta_rev: store.derived.meta_rev,
@@ -146,15 +148,12 @@ impl EditorView {
         record: &WorkspaceCollection,
         today: &str,
     ) -> Rc<[String]> {
-        let revision = ListRevision::of(store);
-        // The views keep the property tables current only for saved property filters. A draft
-        // property filter without one reads the tables on each build.
-        let tables_current = !record.filters.iter().any(|f| f.kind == "property")
-            || store.collections.iter().flat_map(|c| &c.rules).any(|rule| {
-                matches!(rule, CollectionRule::Filter(rule) if rule.params().kind == "property")
-            });
+        let need_properties = record
+            .filters
+            .iter()
+            .any(|filter| filter.kind == "property");
+        let revision = ListRevision::of(store, need_properties);
         if let Some(cached) = &self.rules_match
-            && tables_current
             && cached.revision == revision
             && cached.today == today
             && cached.filters == record.filters
@@ -164,7 +163,7 @@ impl EditorView {
         let ids: Rc<[String]> = store.filtered_doc_ids(record).into();
         self.builds += 1;
         self.rules_match = Some(RulesMatch {
-            revision: ListRevision::of(store),
+            revision,
             today: today.to_owned(),
             filters: record.filters.clone(),
             ids: Rc::clone(&ids),
@@ -175,7 +174,7 @@ impl EditorView {
     /// The documents of `Docs` mode for `search`, built again only when the search or the
     /// metadata changes.
     fn page_match(&mut self, store: &DesktopDocStore, search: &str) -> Rc<[String]> {
-        let revision = ListRevision::of(store);
+        let revision = ListRevision::of(store, false);
         if let Some(cached) = &self.page_match
             && cached.revision == revision
             && cached.search == search
@@ -572,23 +571,35 @@ fn virtual_rows(
     height: f32,
     (view, preview): (&Entity<EditorView>, bool),
     app: &App,
+    row: impl FnMut(usize) -> AnyElement,
+) -> ui::Stateful<ui::Div> {
+    virtual_rows_with_leading(id, list, 0.0, height, (view, preview), app, row)
+}
+
+fn virtual_rows_with_leading(
+    id: &'static str,
+    list: VirtualList,
+    leading_height: f32,
+    height: f32,
+    (view, preview): (&Entity<EditorView>, bool),
+    app: &App,
     mut row: impl FnMut(usize) -> AnyElement,
 ) -> ui::Stateful<ui::Div> {
-    let max_scroll = (list.total_height() - height).max(0.0);
+    let max_scroll = (leading_height + list.total_height() - height).max(0.0);
     let stored = if preview {
         view.read(app).preview_scroll
     } else {
         view.read(app).list_scroll
     };
     let offset = ScrollAxis::new(stored, max_scroll).offset;
-    let slice = list.window(height, offset, 6.0 * ROW_HEIGHT);
+    let (visible_range, leading_spacer) = row_window(&list, leading_height, height, offset);
     let mut rows = div()
         .relative()
-        .top(px(slice.leading_spacer - offset))
+        .top(px(leading_spacer - offset))
         .flex()
         .flex_col()
         .w_full();
-    for index in slice.visible_range {
+    for index in visible_range {
         rows = rows.child(row(index));
     }
     let view = view.clone();
@@ -615,6 +626,32 @@ fn virtual_rows(
             });
         })
         .child(rows)
+}
+
+fn row_window(
+    list: &VirtualList,
+    leading_height: f32,
+    height: f32,
+    offset: f32,
+) -> (std::ops::Range<usize>, f32) {
+    let overscan = 6.0 * ROW_HEIGHT;
+    if leading_height == 0.0 {
+        let slice = list.window(height, offset, overscan);
+        return (slice.visible_range, slice.leading_spacer);
+    }
+    if height <= 0.0 {
+        return (0..0, 0.0);
+    }
+
+    // The empty preview has one tall row before its fixed-height rows.
+    let first_offset = offset - overscan - leading_height;
+    let end_offset = offset + height + overscan - leading_height;
+    let end = 1 + ((end_offset / ROW_HEIGHT).ceil() as usize).min(list.len());
+    if first_offset < 0.0 {
+        return (0..end, 0.0);
+    }
+    let start = ((first_offset / ROW_HEIGHT).floor() as usize).min(list.len());
+    (start + 1..end, leading_height + start as f32 * ROW_HEIGHT)
 }
 
 /// The centered empty state with a title and a tip.
