@@ -21,8 +21,11 @@ pub(super) fn render_turn_into_dropdown<V: OverlayHost>(
     cx: &mut Context<V>,
 ) -> Option<(FlowRect, AnyElement)> {
     let viewport = scene.popover_viewport();
-    let items: Vec<_> =
-        super::block_menu::turn_into_items(!scene.selection_inside_callout).collect();
+    let items: Vec<_> = FORMAT_TURN_INTO_IDS
+        .into_iter()
+        .filter(|id| !scene.selection_inside_callout || *id != "callout")
+        .map(slash_item_const)
+        .collect();
     let width = TOOLBAR_MENU_MIN_W.min((viewport.w - 2.0 * POPOVER_EDGE_MARGIN).max(140.0));
     let height = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
         + items.len() as f32 * TOOLBAR_MENU_ROW_H)
