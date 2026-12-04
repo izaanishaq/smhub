@@ -5,19 +5,19 @@
 use affine_client::WorkspaceSyncStatus;
 use ui::{
     Context, Direction, ElementInputHandler, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, canvas, div, px, svg,
+    ParentElement, StatefulInteractiveElement, Styled, Window, canvas, div, px, svg,
 };
 use ui_kit::LogicalStyled;
 use ui_tokens::icons;
 
 use crate::{
-    state::{MobileAppState, MobileSheet},
+    state::{DRAWER_FILTER_TEXT_SIZE, MobileAppState, MobileSheet},
     strings::MobileStrings,
 };
 
 use super::{
     A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
-    field_text::{FieldText, field_text},
+    field_text::{FieldText, LineText, field_text},
     row_dir,
 };
 
@@ -53,6 +53,7 @@ pub(super) fn render_workspace_drawer(
     dir: Direction,
     strings: &'static MobileStrings,
     a11y_bounds: &A11yBoundsMap,
+    window: &Window,
     cx: &mut Context<MobileShellView>,
 ) -> impl IntoElement {
     let p = progress.clamp(0.0, 1.0);
@@ -210,6 +211,7 @@ pub(super) fn render_workspace_drawer(
         dir,
         strings,
         a11y_bounds,
+        window,
         cx,
     );
 
@@ -467,22 +469,29 @@ fn render_filter_field(
     dir: Direction,
     strings: &'static MobileStrings,
     a11y_bounds: &A11yBoundsMap,
+    window: &Window,
     cx: &mut Context<MobileShellView>,
 ) -> ui::Stateful<ui::Div> {
     let filter = &state.drawer_filter;
     let text = field_text(
         FieldText {
             id: "mobile.drawer.filter_bar",
-            text: filter,
-            selection: state.drawer_filter_selection.clone(),
-            reversed: state.drawer_filter_reversed,
-            preedit: state.drawer_filter_preedit.clone(),
+            line: LineText {
+                text: filter,
+                selection: state.drawer_filter_selection.clone(),
+                reversed: state.drawer_filter_reversed,
+                preedit: state.drawer_filter_preedit.clone(),
+                focused,
+                text_size: DRAWER_FILTER_TEXT_SIZE,
+            },
             placeholder: strings.drawer_filter_placeholder,
-            focused,
-            text_size: 13.0,
+            scroll: state.drawer_filter_scroll,
+            scroll_slot: |state| &mut state.drawer_filter_scroll,
         },
         palette,
         dir,
+        window,
+        cx,
     );
 
     let mut field = row_dir(dir)

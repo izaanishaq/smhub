@@ -16,6 +16,12 @@
 - Keep `Settings` aligned with the 10-section mobile contract and never expose `enable_editor_rtl` in Experimental settings.
   A row without a backing service shows a read-only value (the workspace sync status, where the workspace is stored) instead of a switch that changes nothing.
 - The `Search` query and the `WorkspaceDrawer` filter take text through the one `EntityInputHandler` of `MobileShellView` and the shared `state::TextFieldMut` edit rules.
+  A line longer than its field scrolls (`state::FieldScroll`) only as far as it must to keep the caret, or the end of the IME composition, in view.
+  The renderer, the scroll, and the IME rects and touch offsets of the input handler all read one shaped layout of the line (`views::field_text::FieldLine`), never an estimated character width.
+- The bottom TabBar shows on the four tab routes only while the software keyboard is down (`MobileRoute::shows_tabbar`), as `0.27.5` `AppTabs` hides itself while `VirtualKeyboardService.visible$` is true. The accessibility tree follows the same rule.
+- On the `Page` route the embedded editor in Page mode owns the bottom edge: the shell pads no bottom safe area or keyboard inset, and passes its resolved keyboard height to the editor (`set_host_ime_bottom`), so the `KeyboardToolbar` sits directly on the keyboard. In Edgeless mode the shell keeps the bottom padding, because the canvas places its controls inside the bounds it gets.
+  An overlay sheet over the page (all sheets except `WorkspaceDrawer`) moves the focus from the editor to the shell, so the keyboard goes down.
+  Hosts that draw the selection UI natively set it with `MobileShellView::set_native_selection_ui`; the default (`NativeSelectionUi::default()`) keeps the GPU caret, handles, and menu for Web and tests.
 - Flush a `workspace_bridge/` session through `SqliteWorkspaceStore::flush_session_mutations` (`MobileWorkspaceBridge::flush_session_mutations`) so that local clocks, deletion tombstones, and `pushed_clock` advances commit together.
   `MobileShellView::connect_workspace` binds the transport and starts a one-second UI scheduler timer. The shell flushes SQLite off the UI thread, projects the result into the binding that ran the tick, repaints only when the projection changed what the shell shows, and delivers sync events to the host. The shell commits pending local changes to the old SQLite store before it replaces or detaches a connected bridge.
   A page that leaves the root document leaves the shell with its cached bytes, while shell-only drafts stay.

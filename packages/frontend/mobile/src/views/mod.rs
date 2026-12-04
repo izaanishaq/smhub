@@ -23,6 +23,7 @@ mod toc_sheet;
 
 pub(crate) use doc_info_sheet::{doc_info_rows, doc_info_tag_id};
 pub(crate) use journals::{format_utc_ms, shift_iso_date, week_days_for_date};
+pub use page_editor::NativeSelectionUi;
 pub(super) use palette::{MobilePalette, palette_for};
 
 use std::{
@@ -49,7 +50,7 @@ use crate::{
         InMemoryPlatformAccessibility, MobileA11yAction, SafeAreaMetrics, apply_measured_bounds,
         build_accessibility_tree_with_layout, perform_a11y_action_with_layout,
     },
-    state::{CaretMove, MobileAppState, MobileRoute, MobileSheet},
+    state::{CaretMove, DocMode, MobileAppState, MobileRoute, MobileSheet},
 };
 
 pub(super) trait MobileFlexExt: Styled {
@@ -157,6 +158,12 @@ impl MobileShellView {
 
     pub fn page_editor(&self) -> Option<&ui::Entity<playground::PlaygroundView>> {
         self.page_editor.entity()
+    }
+
+    /// Let the native host draw the selection UI of the embedded editor (see
+    /// [`NativeSelectionUi`]).
+    pub fn set_native_selection_ui(&mut self, selection_ui: NativeSelectionUi) {
+        self.page_editor.set_selection_ui(selection_ui);
     }
 
     pub fn ingest_media_into_active_page(
@@ -386,36 +393,33 @@ impl EntityInputHandler for MobileShellView {
         &mut self,
         range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let char_w = 8.0 * self.state.font_scale.max(0.5);
-        let inset = self.state.active_text_field()?.text_inset;
-        let origin_x: f32 = element_bounds.origin.x.into();
-        let origin_y: f32 = element_bounds.origin.y.into();
-        let max_w: f32 = element_bounds.size.width.into();
-        let x = (origin_x + inset + (range_utf16.start as f32) * char_w)
-            .min(origin_x + (max_w - 48.0).max(inset));
-        let w = ((range_utf16.end.saturating_sub(range_utf16.start) as f32) * char_w).max(2.0);
+        let field = self.state.active_text_field()?;
+        let line = field_text::FieldLine::layout(&field_text::LineText::of_input(&field), window);
+        let start =
+            field.scroll.origin_x - field.scroll.offset + line.x_for_utf16(range_utf16.start);
+        let end = field.scroll.origin_x - field.scroll.offset + line.x_for_utf16(range_utf16.end);
+        let height = 20.0;
+        let top = f32::from(element_bounds.origin.y)
+            + (f32::from(element_bounds.size.height) - height) / 2.0;
         Some(Bounds::new(
-            Point::new(px(x), px(origin_y + 12.0)),
-            size(px(w), px(20.0)),
+            Point::new(px(start), px(top)),
+            size(px((end - start).max(2.0)), px(height)),
         ))
     }
 
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let char_w = 8.0 * self.state.font_scale.max(0.5);
         let field = self.state.active_text_field()?;
-        let total = field.text.encode_utf16().count();
-        let px_x: f32 = point.x.into();
-        // Both fields sit inside a 16 pt content inset.
-        let rel = (px_x - 16.0 - field.text_inset).max(0.0);
-        Some(((rel / char_w).round() as usize).min(total))
+        let line = field_text::FieldLine::layout(&field_text::LineText::of_input(&field), window);
+        let x = f32::from(point.x) - field.scroll.origin_x + field.scroll.offset;
+        Some(line.utf16_for_x(x))
     }
 }
 
@@ -440,12 +444,13 @@ impl Render for MobileShellView {
             .insets_override
             .clone()
             .unwrap_or_else(|| window.insets());
-        let safe = SafeArea::resolve_logical(&raw_insets, dir, SafeAreaEdges::all());
+        let keyboard: f32 = raw_insets.ime.bottom.into();
         let safe_metrics = SafeAreaMetrics {
             left: raw_insets.safe_area.left.into(),
             top: raw_insets.safe_area.top.into(),
             right: raw_insets.safe_area.right.into(),
             bottom: raw_insets.safe_area.bottom.into(),
+            keyboard,
         };
         let content_w = (viewport_w - safe_metrics.left - safe_metrics.right).max(44.0);
         let avail_h = (viewport_h - safe_metrics.top - safe_metrics.bottom).max(160.0);
@@ -453,6 +458,8 @@ impl Render for MobileShellView {
         let search_focused = self.search_focus.is_focused(window);
 
         let mut measured_bc_layout = None;
+        let mut editor_mounted = false;
+        let mut editor_owns_bottom = false;
         let body: ui::AnyElement = match self.state.route.clone() {
             MobileRoute::Home => tabs::render_home(
                 &mut self.state,
@@ -494,6 +501,7 @@ impl Render for MobileShellView {
                 dir,
                 strings,
                 &a11y_bounds,
+                window,
                 cx,
             )
             .into_any_element(),
@@ -511,6 +519,12 @@ impl Render for MobileShellView {
                 let editor_entity =
                     self.page_editor
                         .sync(&mut self.state, &doc_id, content_w, window, cx);
+                if let Some(editor) = &editor_entity {
+                    editor_mounted = true;
+                    editor_owns_bottom = self.state.page_view_mode(&doc_id) == DocMode::Page;
+                    // The editor reads the keyboard from the insets that this shell resolved.
+                    editor.update(cx, |pv, _| pv.set_host_ime_bottom(keyboard));
+                }
                 let (el, bc_layout) = page::render_page(
                     &mut self.state,
                     &doc_id,
@@ -560,10 +574,30 @@ impl Render for MobileShellView {
             window.request_animation_frame();
         }
 
-        let show_tabbar = matches!(
-            self.state.route,
-            MobileRoute::Home | MobileRoute::Explorer | MobileRoute::Journals | MobileRoute::Search
+        let show_tabbar = self.state.route.shows_tabbar(keyboard > 0.0);
+        // A Page editor keeps its keyboard toolbar and its last lines above the bottom safe area
+        // and the keyboard itself, so the shell leaves that edge to it. Padding it here as well
+        // would lift the toolbar by the keyboard height a second time. The Edgeless canvas
+        // places its controls inside the bounds it gets, so the shell keeps padding for it.
+        let safe = SafeArea::resolve_logical(
+            &raw_insets,
+            dir,
+            SafeAreaEdges {
+                bottom: !editor_owns_bottom,
+                ..SafeAreaEdges::all()
+            },
         );
+        // An overlay sheet over the page takes the focus from the editor, so its keyboard goes
+        // down. The drawer manages the focus of its own filter field.
+        if editor_mounted
+            && !matches!(
+                self.state.active_sheet,
+                MobileSheet::None | MobileSheet::WorkspaceDrawer
+            )
+            && !self.search_focus.is_focused(window)
+        {
+            window.focus(&self.search_focus, cx);
+        }
 
         let mut root = div()
             .id("mobile.shell.root")
@@ -632,6 +666,7 @@ impl Render for MobileShellView {
                 dir,
                 strings,
                 &a11y_bounds,
+                window,
                 cx,
             ));
         }

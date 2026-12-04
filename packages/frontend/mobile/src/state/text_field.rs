@@ -18,6 +18,38 @@ pub(crate) enum CaretMove {
     All,
 }
 
+/// Font size of the `Search` query.
+pub(crate) const SEARCH_TEXT_SIZE: f32 = 14.0;
+/// Font size of the `WorkspaceDrawer` filter.
+pub(crate) const DRAWER_FILTER_TEXT_SIZE: f32 = 13.0;
+
+/// Horizontal scroll of a single-line field: how far its text line moves toward the end, and
+/// the window-space start edge and width of the line at the last paint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FieldScroll {
+    pub offset: f32,
+    pub origin_x: f32,
+    pub visible_width: f32,
+}
+
+impl FieldScroll {
+    /// The offset that shows `start..end` of a `content_width` line and moves the text as little
+    /// as possible. A line that was never measured does not scroll.
+    pub(crate) fn revealing(self, start: f32, end: f32, content_width: f32) -> f32 {
+        if self.visible_width <= 0.0 {
+            return 0.0;
+        }
+        let mut offset = self.offset;
+        if end > offset + self.visible_width {
+            offset = end - self.visible_width;
+        }
+        if start < offset {
+            offset = start;
+        }
+        offset.clamp(0.0, (content_width - self.visible_width).max(0.0))
+    }
+}
+
 /// Mutable view of one text field: its text, UTF-16 selection, and IME preedit range.
 pub(crate) struct TextFieldMut<'a> {
     pub text: &'a mut String,
@@ -25,8 +57,9 @@ pub(crate) struct TextFieldMut<'a> {
     /// The active end of the selection is its start, and the anchor its end.
     pub reversed: &'a mut bool,
     pub preedit: &'a mut Option<Range<usize>>,
-    /// Distance from the start edge of the field to its first character.
-    pub text_inset: f32,
+    pub text_size: f32,
+    /// Where the text line of the field was at the last paint.
+    pub scroll: FieldScroll,
 }
 
 impl TextFieldMut<'_> {
@@ -193,7 +226,8 @@ impl MobileAppState {
                 selection: &mut self.drawer_filter_selection,
                 reversed: &mut self.drawer_filter_reversed,
                 preedit: &mut self.drawer_filter_preedit,
-                text_inset: 35.0,
+                text_size: DRAWER_FILTER_TEXT_SIZE,
+                scroll: self.drawer_filter_scroll,
             });
         }
         (self.route == MobileRoute::Search).then(|| TextFieldMut {
@@ -201,7 +235,8 @@ impl MobileAppState {
             selection: &mut self.search_selection,
             reversed: &mut self.search_reversed,
             preedit: &mut self.search_preedit,
-            text_inset: 36.0,
+            text_size: SEARCH_TEXT_SIZE,
+            scroll: self.search_scroll,
         })
     }
 }
@@ -233,7 +268,8 @@ mod tests {
             selection,
             reversed,
             preedit,
-            text_inset: 0.0,
+            text_size: SEARCH_TEXT_SIZE,
+            scroll: FieldScroll::default(),
         }
     }
 
@@ -392,6 +428,39 @@ mod tests {
                 (f.text.as_str(), f.selection.clone(), f.preedit.clone()),
                 (text, selection, preedit),
                 "{initial:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_scroll_reveals_the_active_end_and_moves_the_text_as_little_as_possible() {
+        // `(offset, visible width, reveal start, reveal end, content width, new offset)`
+        let cases = [
+            // A line that fits never scrolls.
+            (0.0, 200.0, 120.0, 122.0, 122.0, 0.0),
+            // `End` on a long line: the caret lands on the end edge.
+            (0.0, 200.0, 390.0, 392.0, 392.0, 192.0),
+            // A caret step back inside the view keeps the text still.
+            (192.0, 200.0, 380.0, 382.0, 392.0, 192.0),
+            // A caret step back past the start edge scrolls just enough.
+            (192.0, 200.0, 180.0, 182.0, 392.0, 180.0),
+            // `Home` scrolls back to the start.
+            (192.0, 200.0, 0.0, 2.0, 392.0, 0.0),
+            // A deleted tail never leaves empty space at the end.
+            (192.0, 200.0, 250.0, 252.0, 300.0, 100.0),
+            // A line that was never measured does not scroll.
+            (0.0, 0.0, 390.0, 392.0, 392.0, 0.0),
+        ];
+        for (offset, visible_width, start, end, content, expected) in cases {
+            let scroll = FieldScroll {
+                offset,
+                origin_x: 0.0,
+                visible_width,
+            };
+            assert_eq!(
+                scroll.revealing(start, end, content),
+                expected,
+                "{offset} {visible_width} {start}..{end} of {content}"
             );
         }
     }

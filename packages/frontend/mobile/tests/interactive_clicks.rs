@@ -16,12 +16,13 @@ use std::{
 use affine_client::{ContextState, DirectKind, NavTarget, Origin};
 use affine_mobile::{
     BackOutcome, InMemoryPlatformAccessibility, MobileA11yAction, MobileBackCoordinator,
-    MobileLocale, MobileRoute, MobileSheet, MobileShellView, register_mobile_fonts,
-    seed_showcase_state, validate_accessibility_tree,
+    MobileLocale, MobileRoute, MobileSheet, MobileShellView, NativeSelectionUi,
+    register_mobile_fonts, seed_showcase_state, validate_accessibility_tree,
 };
 use ui::{
-    Application, Bounds, EntityInputHandler, HeadlessPlatform, KeyDownEvent, Keystroke,
-    PlatformInput, WindowBounds, WindowHandle, WindowOptions, point, prelude::*, px, size,
+    Application, Bounds, Edges, EntityInputHandler, HeadlessPlatform, KeyDownEvent, Keystroke,
+    PlatformInput, WindowBounds, WindowHandle, WindowInsets, WindowOptions, point, prelude::*, px,
+    size,
 };
 use ui_tokens::ThemeMode;
 
@@ -2473,4 +2474,392 @@ fn drawer_filter_takes_ime_text_moves_and_draws_the_caret_filters_rows_and_clear
     let (filter, sheet) = t.read(|v, _| (v.state.drawer_filter.clone(), v.state.active_sheet));
     assert_eq!((filter.as_str(), sheet), ("", MobileSheet::WorkspaceDrawer));
     assert!(t.has_element("mobile.drawer.doc.doc-arch"));
+}
+
+/// Window-space `(x, y, width, height)` of the element `id` in a fresh frame.
+fn element_bounds(t: &TestApp, id: &str) -> Option<(f32, f32, f32, f32)> {
+    t.headless_win.request_frame();
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |_, window, _| {
+                window
+                    .frame_snapshot()
+                    .elements
+                    .get(id)
+                    .map(|el| (el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height))
+            })
+        })
+        .unwrap()
+}
+
+/// Report a `safe_bottom` home indicator and a `keyboard` software keyboard over the bottom
+/// edge, as a native host does.
+fn set_bottom_insets(t: &TestApp, safe_bottom: f32, keyboard: f32) {
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                v.set_insets_override(Some(WindowInsets {
+                    safe_area: Edges {
+                        bottom: px(safe_bottom),
+                        ..Edges::default()
+                    },
+                    ime: Edges {
+                        bottom: px(keyboard),
+                        ..Edges::default()
+                    },
+                    ..WindowInsets::default()
+                }));
+                cx.notify();
+            })
+        })
+        .unwrap();
+    t.platform.run_until_parked();
+    t.headless_win.request_frame();
+    t.platform.run_until_parked();
+}
+
+/// Click into the first body paragraph of the embedded editor.
+fn click_editor_body(t: &TestApp) {
+    t.headless_win.request_frame();
+    let pt = t
+        .app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, window, cx| {
+                let pv = v.page_editor().expect("embedded editor").read(cx);
+                let (origin, canvas) = pv.canvas_rect(window);
+                let geom = playground::block_flow::page_geometry(f32::from(canvas.width));
+                let layout = pv.flow_layout().expect("editor layout");
+                let body = layout
+                    .blocks
+                    .iter()
+                    .find(|b| {
+                        b.editable()
+                            && !matches!(b.body.kind, playground::block_flow::FlowKind::Title)
+                    })
+                    .expect("editable body paragraph")
+                    .rect();
+                point(
+                    px(f32::from(origin.x) + geom.column_x + body.x + 16.0),
+                    px(f32::from(origin.y) + body.y + body.h * 0.5),
+                )
+            })
+        })
+        .unwrap();
+    t.headless_win.simulate_click(pt);
+    t.platform.run_until_parked();
+    t.headless_win.request_frame();
+}
+
+fn shell_has_focus(t: &TestApp) -> bool {
+    t.headless_win.request_frame();
+    t.platform.run_until_parked();
+    t.app
+        .update(|cx| {
+            t.window_handle
+                .update(cx, |v, window, _| v.search_focus.is_focused(window))
+        })
+        .unwrap()
+}
+
+#[test]
+fn page_mode_editor_owns_the_bottom_edge_with_its_keyboard_toolbar_on_the_keyboard() {
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    set_bottom_insets(&t, 34.0, 0.0);
+    click_editor_body(&t);
+    let canvas_bottom = |t: &TestApp| {
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    let (origin, size) = v.page_editor().unwrap().read(cx).canvas_rect(window);
+                    f32::from(origin.y) + f32::from(size.height)
+                })
+            })
+            .unwrap()
+    };
+
+    // `(keyboard, bottom edge of the keyboard toolbar)`: the editor reaches the window bottom.
+    for (keyboard, toolbar_bottom) in [
+        (336.0, Some(844.0 - 336.0)),
+        (291.0, Some(844.0 - 291.0)),
+        (0.0, None),
+    ] {
+        set_bottom_insets(&t, 34.0, keyboard);
+        assert_eq!(canvas_bottom(&t), 844.0, "keyboard {keyboard}");
+        let toolbar =
+            element_bounds(&t, "overlay.keyboard_toolbar").map(|(_, y, _, h)| (y + h).round());
+        assert_eq!(toolbar, toolbar_bottom, "keyboard {keyboard}");
+    }
+
+    // The Edgeless canvas stays inside the bottom safe area that the shell pads.
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                let now_ms = v.clock_ms(cx);
+                v.state.set_page_view_mode(
+                    "doc-arch",
+                    affine_mobile::state::DocMode::Edgeless,
+                    now_ms,
+                );
+                cx.notify();
+            })
+        })
+        .unwrap();
+    set_bottom_insets(&t, 34.0, 0.0);
+    assert_eq!(canvas_bottom(&t), 844.0 - 34.0);
+}
+
+#[test]
+fn overlay_sheets_over_a_page_take_the_editor_focus_and_the_drawer_leaves_it() {
+    // A host opens the sheet (an accessibility action or a deep link), so no click on the
+    // shell moves the focus first. `(sheet, the shell takes the focus)`
+    for (sheet, shell_focus) in [
+        (MobileSheet::DocActions, true),
+        (MobileSheet::DocInfo, true),
+        (MobileSheet::Backlinks, true),
+        (MobileSheet::ConfirmTrashDoc, true),
+        (MobileSheet::WorkspaceDrawer, false),
+    ] {
+        let t = TestApp::launch(390, 844, MobileLocale::En);
+        t.click_id("mobile.home.doc.doc-arch");
+        click_editor_body(&t);
+        assert!(
+            !shell_has_focus(&t),
+            "the editor has the focus before {sheet:?}"
+        );
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, _, cx| {
+                    let now_ms = v.clock_ms(cx);
+                    v.state.open_sheet_from(sheet, None, now_ms);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        assert_eq!(t.read(|v, _| v.state.active_sheet), sheet);
+        assert_eq!(shell_has_focus(&t), shell_focus, "{sheet:?}");
+    }
+}
+
+#[test]
+fn tabbar_hides_while_the_software_keyboard_is_up() {
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    // `(tab, keyboard, TabBar shows)`
+    for (tab, keyboard, shows) in [
+        ("mobile.tab.home", 0.0, true),
+        ("mobile.tab.home", 300.0, false),
+        ("mobile.tab.search", 0.0, true),
+        ("mobile.tab.search", 300.0, false),
+    ] {
+        set_bottom_insets(&t, 34.0, 0.0);
+        t.click_id(tab);
+        set_bottom_insets(&t, 34.0, keyboard);
+        assert_eq!(t.has_element("mobile.tabbar"), shows, "{tab} {keyboard}");
+        let a11y_tabbar =
+            t.read(|v, _| v.published_a11y_tree().nodes.contains_key("app.nav.tabbar"));
+        assert_eq!(a11y_tabbar, shows, "{tab} {keyboard}");
+    }
+}
+
+#[test]
+fn native_selection_ui_takes_the_caret_from_the_gpu_editor() {
+    // `(selection UI of the host, the GPU editor draws the caret)`
+    for (selection_ui, gpu_caret) in [
+        (NativeSelectionUi::default(), true),
+        (
+            NativeSelectionUi {
+                native_selection_ui: true,
+                native_suppresses_gpu_caret_and_selection: false,
+            },
+            true,
+        ),
+        (
+            NativeSelectionUi {
+                native_selection_ui: true,
+                native_suppresses_gpu_caret_and_selection: true,
+            },
+            false,
+        ),
+    ] {
+        let t = TestApp::launch(390, 844, MobileLocale::En);
+        t.app
+            .update(|cx| {
+                t.window_handle
+                    .update(cx, |v, _, _| v.set_native_selection_ui(selection_ui))
+            })
+            .unwrap();
+        t.click_id("mobile.home.doc.doc-arch");
+        click_editor_body(&t);
+        assert_eq!(
+            t.has_element("page.local_caret"),
+            gpu_caret,
+            "{selection_ui:?}"
+        );
+    }
+}
+
+#[test]
+fn long_field_text_scrolls_to_keep_the_caret_inside_the_field() {
+    const QUERY: &str = "mobile shell breadcrumb architecture sync design note";
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    let key = |keystroke: &'static str| {
+        t.headless_win
+            .dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse(keystroke).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }));
+        t.platform.run_until_parked();
+    };
+    let type_query = || {
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    v.replace_text_in_range(None, QUERY, window, cx);
+                })
+            })
+            .unwrap();
+        t.platform.run_until_parked();
+    };
+
+    // `(how to reach the field, field ID, the clear button at the end of the field)`
+    let search: &dyn Fn() = &|| {
+        t.click_id("mobile.tab.search");
+        t.click_id("mobile.search.clear_btn");
+        t.click_id("mobile.search.input");
+    };
+    let drawer: &dyn Fn() = &|| {
+        t.click_id("mobile.tab.home");
+        t.click_id("mobile.home.doc.doc-arch");
+        t.click_id("mobile.page.drawer_btn");
+        t.click_id("mobile.drawer.filter_bar");
+    };
+    for (open, field, clear) in [
+        (search, "mobile.search.input", "mobile.search.clear_btn"),
+        (
+            drawer,
+            "mobile.drawer.filter_bar",
+            "mobile.drawer.filter_clear_btn",
+        ),
+    ] {
+        open();
+        type_query();
+        assert_eq!(QUERY.len(), 53);
+        let (field_x, _, _, _) = element_bounds(&t, field).unwrap();
+        let (clear_x, _, _, _) = element_bounds(&t, clear).unwrap();
+        let caret_id = format!("{field}.caret");
+        let caret = |t: &TestApp| element_bounds(t, &caret_id).map(|(x, _, w, _)| (x, x + w));
+        let mut carets = Vec::new();
+        for keys in [
+            &["end"][..],
+            &["left", "left"],
+            &["home"],
+            &["shift-right", "shift-right"],
+            &["end", "shift-left"],
+            &["end", "backspace"],
+        ] {
+            for k in keys {
+                key(k);
+            }
+            let (start, end) = caret(&t).unwrap_or_else(|| panic!("{field} {keys:?}"));
+            assert!(
+                start >= field_x && end <= clear_x,
+                "{field} {keys:?}: caret {start}..{end} leaves {field_x}..{clear_x}"
+            );
+            carets.push(start);
+        }
+        // `End` puts the caret at the end edge of the line. Two steps back move the caret
+        // and keep the text still, and `Home` puts the caret back at the start edge.
+        assert!(carets[0] > carets[2] + 100.0, "{field} {carets:?}");
+        assert!(carets[0] - carets[1] > 8.0, "{field} {carets:?}");
+        assert!(carets[2] - field_x < 48.0, "{field} {carets:?}");
+    }
+}
+
+#[test]
+fn field_ime_rects_and_touch_offsets_follow_the_shaped_glyphs() {
+    const QUERY: &str = "offline-first collaborative workspace synchronization notes";
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    t.click_id("mobile.page.drawer_btn");
+    t.click_id("mobile.drawer.filter_bar");
+    let (fx, fy, fw, fh) = element_bounds(&t, "mobile.drawer.filter_bar").unwrap();
+    let field = Bounds::new(point(px(fx), px(fy)), size(px(fw), px(fh)));
+    let set_text = |text: &str| {
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    let len = v.text_length_utf16(window, cx).unwrap_or(0);
+                    v.replace_text_in_range(Some(0..len), text, window, cx);
+                })
+            })
+            .unwrap();
+        // The first frame measures the line, the next ones settle its scroll.
+        for _ in 0..3 {
+            t.headless_win.request_frame();
+            t.platform.run_until_parked();
+        }
+    };
+    let rect = |offset: usize| {
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    v.bounds_for_range(offset..offset, field, window, cx)
+                        .expect("caret rect")
+                })
+            })
+            .unwrap()
+    };
+
+    // The same offset in narrow and wide glyphs: the caret rect is where the caret shows, up
+    // to the rounding of the layout to whole pixels.
+    let mut ends = Vec::new();
+    for text in ["iiii", "WWWW"] {
+        set_text(text);
+        let (caret_x, _, _, _) = element_bounds(&t, "mobile.drawer.filter_bar.caret").unwrap();
+        let end = f32::from(rect(4).origin.x);
+        assert!(
+            (end - caret_x).abs() < 1.0,
+            "{text}: rect {end}, caret {caret_x}"
+        );
+        ends.push(end);
+    }
+    assert!(ends[1] > ends[0] + 20.0, "{ends:?}");
+
+    // A scrolled line: the rect of each offset, given back as a touch, lands on that offset.
+    set_text(QUERY);
+    let len = QUERY.encode_utf16().count();
+    for offset in [len, len - 5, len - 21] {
+        let b = rect(offset);
+        let center = point(
+            b.origin.x + b.size.width / 2.0,
+            b.origin.y + b.size.height / 2.0,
+        );
+        let touched = t
+            .app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    v.character_index_for_point(center, window, cx)
+                })
+            })
+            .unwrap();
+        assert_eq!(touched, Some(offset), "{b:?}");
+        let x = f32::from(b.origin.x);
+        assert!(
+            x >= fx && x <= fx + fw,
+            "offset {offset} at {x} leaves the field"
+        );
+    }
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, window, cx| {
+                v.set_selected_text_range(len..len, window, cx);
+                v.replace_text_in_range(None, "!", window, cx);
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        t.read(|v, _| v.state.drawer_filter.clone()),
+        format!("{QUERY}!")
+    );
 }

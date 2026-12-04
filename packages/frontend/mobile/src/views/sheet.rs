@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc};
 use affine_client::{BreadcrumbAction, ContextState, LocationChoice, Origin};
 use ui::{
     Context, Direction, FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, canvas, div, px,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use ui_kit::LogicalStyled;
 
@@ -33,6 +33,7 @@ pub(super) fn render_active_sheet(
     dir: Direction,
     strings: &'static MobileStrings,
     a11y_bounds: &A11yBoundsMap,
+    window: &Window,
     cx: &mut Context<MobileShellView>,
 ) -> impl IntoElement {
     if sheet_kind == MobileSheet::WorkspaceDrawer {
@@ -47,6 +48,7 @@ pub(super) fn render_active_sheet(
             dir,
             strings,
             a11y_bounds,
+            window,
             cx,
         )
         .into_any_element();

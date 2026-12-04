@@ -166,3 +166,85 @@ class AndroidBootstrapCoordinator(
     }
   }
 }
+
+/**
+ * Bootstrap state of one activity: the last outcome, the shell workspace mount, and the
+ * automatic retries that the lifecycle entries (`onResume`, `onNewIntent`) start.
+ *
+ * A run is numbered when it begins, and only the newest run records its outcome. The lifecycle
+ * entries retry as [AndroidBootstrapCoordinator.retryPlan] plans while no shell workspace is
+ * mounted (an incomplete outcome, an allowlist without a workspace yet, or a mount that
+ * failed), at most [maxAutoRetries] times in a row. A manual retry and a mounted workspace
+ * reset that count.
+ */
+internal class ShellBootstrapState(private val maxAutoRetries: Int) {
+  @Volatile
+  var outcome: BootstrapOutcome? = null
+    private set
+
+  /** A bootstrap run recorded its outcome. */
+  @Volatile
+  var completed: Boolean = false
+    private set
+
+  var workspaceMounted: Boolean = false
+    private set
+
+  private var inFlight = false
+  private var generation = 0L
+  private var autoRetries = 0
+
+  val retryPlan: AndroidBootstrapCoordinator.Retry
+    get() = AndroidBootstrapCoordinator.retryPlan(outcome, workspaceMounted)
+
+  /** The lifecycle entries retry while a recorded outcome leaves no shell workspace mounted. */
+  val wantsAutoRetry: Boolean
+    get() = completed && retryPlan != AndroidBootstrapCoordinator.Retry.NONE
+
+  /**
+   * `onResume` and `onNewIntent`: run [retry] while the bootstrap is not done and automatic
+   * retries remain, else [drainShares].
+   */
+  fun onLifecycleEntry(retry: () -> Unit, drainShares: () -> Unit) {
+    if (wantsAutoRetry && autoRetries < maxAutoRetries) retry() else drainShares()
+  }
+
+  /**
+   * Begin a run and return its number, or `null` while a run is in flight or after
+   * [maxAutoRetries] automatic retries.
+   */
+  fun begin(manual: Boolean): Long? {
+    if (inFlight) return null
+    if (manual) {
+      autoRetries = 0
+    } else {
+      if (autoRetries >= maxAutoRetries) return null
+      autoRetries += 1
+    }
+    inFlight = true
+    generation += 1
+    return generation
+  }
+
+  /** The run [run] ended without an outcome. */
+  fun abandon(run: Long) {
+    if (run == generation) inFlight = false
+  }
+
+  /**
+   * Record the outcome of run [run]. [mount] mounts the shell workspace of the outcome and
+   * returns `null` when the outcome opened none. Returns `false` for a run that a newer run
+   * replaced.
+   */
+  fun finish(run: Long, result: BootstrapOutcome, mount: (BootstrapOutcome) -> Boolean?): Boolean {
+    if (run != generation) return false
+    inFlight = false
+    outcome = result
+    completed = true
+    if (!workspaceMounted) {
+      workspaceMounted = mount(result) == true
+    }
+    if (!wantsAutoRetry) autoRetries = 0
+    return true
+  }
+}

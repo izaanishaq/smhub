@@ -4,16 +4,19 @@
 use affine_client::{DirectKind, Origin};
 use ui::{
     Context, Direction, ElementInputHandler, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, canvas, div, px, svg,
+    ParentElement, StatefulInteractiveElement, Styled, Window, canvas, div, px, svg,
 };
 use ui_kit::LogicalStyled;
 use ui_tokens::icons;
 
-use crate::{state::MobileAppState, strings::MobileStrings};
+use crate::{
+    state::{MobileAppState, SEARCH_TEXT_SIZE},
+    strings::MobileStrings,
+};
 
 use super::{
     A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
-    field_text::{FieldText, field_text},
+    field_text::{FieldText, LineText, field_text},
     row_dir, utf16_to_byte,
 };
 
@@ -27,6 +30,7 @@ pub(super) fn render_search(
     dir: Direction,
     strings: &'static MobileStrings,
     a11y_bounds: &A11yBoundsMap,
+    window: &Window,
     cx: &mut Context<MobileShellView>,
 ) -> impl IntoElement {
     let hits = state.search_hits();
@@ -35,16 +39,22 @@ pub(super) fn render_search(
     let input_text = field_text(
         FieldText {
             id: "mobile.search.input",
-            text: &state.search_query,
-            selection: state.search_selection.clone(),
-            reversed: state.search_reversed,
-            preedit: state.search_preedit.clone(),
+            line: LineText {
+                text: &state.search_query,
+                selection: state.search_selection.clone(),
+                reversed: state.search_reversed,
+                preedit: state.search_preedit.clone(),
+                focused: is_focused,
+                text_size: SEARCH_TEXT_SIZE,
+            },
             placeholder: strings.search_placeholder,
-            focused: is_focused,
-            text_size: 14.0,
+            scroll: state.search_scroll,
+            scroll_slot: |state| &mut state.search_scroll,
         },
         palette,
         dir,
+        window,
+        cx,
     );
 
     let mut search_bar = row_dir(dir)

@@ -419,6 +419,7 @@ pub fn seed_showcase_state(
         search_selection: 0..0,
         search_reversed: false,
         search_preedit: None,
+        search_scroll: Default::default(),
         search_engine: WeightedSearchEngine::default(),
         settings,
         system_dark: matches!(theme, ThemeMode::Dark),
@@ -427,6 +428,7 @@ pub fn seed_showcase_state(
         drawer_filter_selection: 0..0,
         drawer_filter_reversed: false,
         drawer_filter_preedit: None,
+        drawer_filter_scroll: Default::default(),
         page_session: Default::default(),
         sheet_extent: Default::default(),
     };

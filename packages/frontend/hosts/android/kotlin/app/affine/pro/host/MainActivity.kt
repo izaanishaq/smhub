@@ -43,6 +43,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.autofill.AutofillManager
@@ -2587,8 +2588,17 @@ internal class AffineSurfaceView(
   private var touchDownY = 0f
   private var touchMovedBeyondSlop = false
 
-  /** Shell controls, published to TalkBack and UI Automator as virtual views. */
-  private val accessibilityViews = ShellAccessibilityViews()
+  /**
+   * Shell controls, published to TalkBack and UI Automator as virtual views. Events go out only
+   * while an accessibility service runs: `requestSendAccessibilityEvent` throws once the last
+   * service stops, which is when the system clears the accessibility focus.
+   */
+  private val accessibilityViews = ShellAccessibilityViews(
+    accessibilityEnabled = {
+      context.getSystemService(AccessibilityManager::class.java)?.isEnabled == true
+    },
+    sendEvent = ::sendVirtualViewEvent,
+  )
 
   private val shellAccessibilityProvider = object : AccessibilityNodeProvider() {
     override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
@@ -2650,16 +2660,10 @@ internal class AffineSurfaceView(
         return performAccessibilityAction(action, arguments)
       }
       when (action) {
-        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
-          if (!accessibilityViews.focus(virtualViewId)) return false
-          invalidate()
-          sendVirtualViewEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
-          return true
-        }
+        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,
         AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
-          if (!accessibilityViews.clearFocus(virtualViewId)) return false
+          if (!accessibilityViews.performFocusAction(virtualViewId, action)) return false
           invalidate()
-          sendVirtualViewEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED)
           return true
         }
       }
@@ -2673,7 +2677,7 @@ internal class AffineSurfaceView(
       NativeBridge.nativeOnTouchEvent(handle, ACCESSIBILITY_POINTER_ID, 0, x, y)
       NativeBridge.nativeOnTouchEvent(handle, ACCESSIBILITY_POINTER_ID, 2, x, y)
       onTouchDispatched()
-      sendVirtualViewEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
+      accessibilityViews.announce(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
       sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
       return true
     }
@@ -3102,20 +3106,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
   private var lastMenuRightPx: Int = 0
   private var lastMenuBottomPx: Int = 0
   private var actionModeHiddenForMotion: Boolean = false
-  @Volatile
-  var lastBootstrapOutcome: BootstrapOutcome? = null
-    private set
+  private val bootstrap = ShellBootstrapState(maxAutoRetries = 3)
+  val lastBootstrapOutcome: BootstrapOutcome?
+    get() = bootstrap.outcome
   @Volatile
   var currentDestination: String = "workspace/home"
     private set
   private var frameLoopActive: Boolean = false
   private var frameCallbackPosted: Boolean = false
   private var surfaceReady: Boolean = false
-  private var bootstrapCompleted: Boolean = false
-  private var bootstrapInFlight: Boolean = false
-  private var bootstrapGeneration: Long = 0L
-  private var autoBootstrapRetries: Int = 0
-  private val maxAutoBootstrapRetries: Int = 3
   private var lastObservedPageReadonly: Boolean = false
   private var backCallback: OnBackInvokedCallback? = null
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -3383,41 +3382,37 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       filesDirProvider = { filesDir.absolutePath },
     )
     shareIntentBridge = ShareIntentBridge(handleProvider = { nativeHandle })
-    bootstrapInFlight = true
-    val initialGen = ++bootstrapGeneration
-    bootstrapCoordinator.start(LegacyLocalStorageProbe(this)) { outcome ->
-      if (initialGen != bootstrapGeneration) return@start
-      bootstrapInFlight = false
-      applyBootstrapOutcome(outcome)
+    bootstrap.begin(manual = true)?.let { run ->
+      bootstrapCoordinator.start(LegacyLocalStorageProbe(this)) { outcome ->
+        applyBootstrapOutcome(run, outcome)
+      }
     }
   }
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    if (bootstrapCompleted && lastBootstrapOutcome?.isComplete != true) {
-      retryBootstrapIfNeeded(manual = false)
-    } else {
-      drainPendingShareIntentIfReady()
-    }
+    bootstrap.onLifecycleEntry(
+      retry = { retryBootstrapIfNeeded(manual = false) },
+      drainShares = ::drainPendingShareIntentIfReady,
+    )
   }
 
   override fun onResume() {
     super.onResume()
     syncSystemDark(resources.configuration)
-    if (bootstrapCompleted && lastBootstrapOutcome?.isComplete != true) {
-      retryBootstrapIfNeeded(manual = false)
-    } else {
-      drainPendingShareIntentIfReady()
-    }
+    bootstrap.onLifecycleEntry(
+      retry = { retryBootstrapIfNeeded(manual = false) },
+      drainShares = ::drainPendingShareIntentIfReady,
+    )
   }
 
   private fun drainPendingShareIntentIfReady() {
-    if (nativeHandle == 0L || !::shareIntentBridge.isInitialized || !bootstrapCompleted) {
+    if (nativeHandle == 0L || !::shareIntentBridge.isInitialized || !bootstrap.completed) {
       return
     }
     val drainTargetProvider: () -> ShareIntentBridge.ShareDrainTarget = {
-      ShareIntentBridge.resolveDrainTarget(bootstrapCompleted, lastBootstrapOutcome)
+      ShareIntentBridge.resolveDrainTarget(bootstrap.completed, bootstrap.outcome)
     }
     val ingestNow: () -> Int = {
       val targetWsKey = when (val target = drainTargetProvider()) {
@@ -3439,7 +3434,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     shareIntentBridge.triggerDiskInboxDrainAsync(
       inbox = inbox,
       drainTargetProvider = drainTargetProvider,
-      isReady = { nativeHandle != 0L && bootstrapCompleted },
+      isReady = { nativeHandle != 0L && bootstrap.completed },
       ingestNative = ingestNow,
       runNative = { block ->
         val latch = java.util.concurrent.CountDownLatch(1)
@@ -3469,34 +3464,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     onComplete: (BootstrapOutcome) -> Unit = {},
   ) {
     if (nativeHandle == 0L) return
-    val current = lastBootstrapOutcome
-    val plan = AndroidBootstrapCoordinator.retryPlan(current, shellWorkspaceMounted)
+    val current = bootstrap.outcome
+    val plan = bootstrap.retryPlan
     if (plan == AndroidBootstrapCoordinator.Retry.NONE && current != null) {
-      autoBootstrapRetries = 0
       onComplete(current)
       return
     }
-    if (bootstrapInFlight) return
-    if (!manual) {
-      if (autoBootstrapRetries >= maxAutoBootstrapRetries) return
-      autoBootstrapRetries += 1
-    } else {
-      autoBootstrapRetries = 0
-    }
+    val run = bootstrap.begin(manual) ?: return
     if (current == null || plan == AndroidBootstrapCoordinator.Retry.RESTART) {
-      bootstrapInFlight = true
-      val retryGen = ++bootstrapGeneration
       try {
         bootstrapCoordinator.start(LegacyLocalStorageProbe(this)) { outcome ->
-          if (retryGen != bootstrapGeneration) return@start
-          bootstrapInFlight = false
-          applyBootstrapOutcome(outcome)
+          applyBootstrapOutcome(run, outcome)
           onComplete(outcome)
         }
       } catch (_: Throwable) {
-        if (retryGen == bootstrapGeneration) {
-          bootstrapInFlight = false
-        }
+        bootstrap.abandon(run)
         val fallback = current ?: BootstrapOutcome(
           imported = false,
           canCreateDefaultWorkspace = false,
@@ -3508,8 +3490,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       }
       return
     }
-    bootstrapInFlight = true
-    val retryGen = ++bootstrapGeneration
     bootstrapRetryExecutor.execute {
       var updated: BootstrapOutcome = current
       try {
@@ -3518,10 +3498,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         updated = current
       } finally {
         mainHandler.post {
-          if (retryGen == bootstrapGeneration) {
-            bootstrapInFlight = false
-            applyBootstrapOutcome(updated)
-          }
+          applyBootstrapOutcome(run, updated)
           onComplete(updated)
         }
       }
@@ -3546,7 +3523,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       frameCallbackPosted = false
     }
     if (nativeHandle != 0L) {
-      if (shellWorkspaceMounted) {
+      if (bootstrap.workspaceMounted) {
         NativeBridge.nativeShellFlushWorkspace(nativeHandle)
       }
       NativeBridge.nativeStorageCheckpointAllPassive(nativeHandle)
@@ -3554,33 +3531,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     super.onStop()
   }
 
-  private var shellWorkspaceMounted = false
-
   /**
-   * Records a first or retried bootstrap result, shows its mounted local workspace in the shell
-   * in place of the showcase, and resumes pending share intents.
+   * Records the outcome of bootstrap run [run] (first start, retried start, or
+   * `retryFailedWorkspaces`), shows its mounted local workspace in the shell in place of the
+   * showcase, and resumes pending share intents. An outcome of a replaced run is dropped.
    */
-  private fun applyBootstrapOutcome(outcome: BootstrapOutcome) {
-    lastBootstrapOutcome = outcome
-    bootstrapCompleted = true
-    if (outcome.isComplete) {
-      autoBootstrapRetries = 0
-    }
-    if (!shellWorkspaceMounted && nativeHandle != 0L) {
-      bootstrapCoordinator.shellWorkspaceId(outcome)?.let { workspaceId ->
-        shellWorkspaceMounted = NativeBridge.nativeShellMountWorkspace(
-          nativeHandle,
-          filesDir.absolutePath,
-          "workspace",
-          "local",
-          workspaceId,
-          workspaceId,
-          System.currentTimeMillis(),
-        )
-      }
-    }
+  private fun applyBootstrapOutcome(run: Long, outcome: BootstrapOutcome) {
+    if (!bootstrap.finish(run, outcome, ::mountShellWorkspace)) return
     drainPendingShareIntentIfReady()
     requestFrameAndSchedule()
+  }
+
+  /** Mounts the shell workspace of [outcome]; `null` when the outcome opened none. */
+  private fun mountShellWorkspace(outcome: BootstrapOutcome): Boolean? {
+    if (nativeHandle == 0L) return null
+    val workspaceId = bootstrapCoordinator.shellWorkspaceId(outcome) ?: return null
+    return NativeBridge.nativeShellMountWorkspace(
+      nativeHandle,
+      filesDir.absolutePath,
+      "workspace",
+      "local",
+      workspaceId,
+      workspaceId,
+      System.currentTimeMillis(),
+    )
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
@@ -4119,7 +4093,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
  * keeps one positive virtual view ID for the life of the view, so IDs stay the same when other
  * nodes come and go; IDs count up and never take `HOST_VIEW_ID` or `View.NO_ID`.
  */
-internal class ShellAccessibilityViews {
+internal class ShellAccessibilityViews(
+  private val accessibilityEnabled: () -> Boolean = { true },
+  private val sendEvent: (virtualViewId: Int, eventType: Int) -> Unit = { _, _ -> },
+) {
   private val virtualIdsByNodeId = HashMap<String, Int>()
   private var nextVirtualId = 1
   private var nodes: Map<Int, ShellAccessibilityNode> = emptyMap()
@@ -4158,6 +4135,27 @@ internal class ShellAccessibilityViews {
     if (focusedVirtualId != virtualViewId) return false
     focusedVirtualId = View.NO_ID
     return true
+  }
+
+  /**
+   * Apply `ACTION_ACCESSIBILITY_FOCUS` or `ACTION_CLEAR_ACCESSIBILITY_FOCUS` to
+   * `virtualViewId` and announce the change. Returns `true` when the focus changed.
+   */
+  fun performFocusAction(virtualViewId: Int, action: Int): Boolean {
+    val event = when (action) {
+      AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS ->
+        if (focus(virtualViewId)) AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED else return false
+      AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS ->
+        if (clearFocus(virtualViewId)) AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED else return false
+      else -> return false
+    }
+    announce(virtualViewId, event)
+    return true
+  }
+
+  /** Send `eventType` for `virtualViewId` while an accessibility service runs. */
+  fun announce(virtualViewId: Int, eventType: Int) {
+    if (accessibilityEnabled()) sendEvent(virtualViewId, eventType)
   }
 }
 

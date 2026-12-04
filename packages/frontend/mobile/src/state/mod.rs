@@ -21,7 +21,10 @@ pub use affine_store::directory::DocMode;
 pub use derived::WorkStats;
 pub(crate) use derived::cached;
 pub use page_session::{DocAction, PageSession, TocEntry, VIEW_MODE_SWITCH};
-pub(crate) use text_field::{CaretMove, utf16_to_byte};
+pub use text_field::FieldScroll;
+pub(crate) use text_field::{
+    CaretMove, DRAWER_FILTER_TEXT_SIZE, SEARCH_TEXT_SIZE, TextFieldMut, utf16_to_byte,
+};
 pub use workspace::{
     MobileCollection, MobileDocBlock, MobileDocRecord, WorkspaceData, WorkspaceSummary,
 };
@@ -70,6 +73,18 @@ pub enum MobileRoute {
     Search,
     Page(String),
     Settings,
+}
+
+impl MobileRoute {
+    /// Whether the bottom TabBar shows: on the tab routes only, and never while the software
+    /// keyboard is up (`0.27.5` `AppTabs` hides itself while `VirtualKeyboardService.visible$`).
+    pub fn shows_tabbar(&self, keyboard_visible: bool) -> bool {
+        !keyboard_visible
+            && matches!(
+                self,
+                Self::Home | Self::Explorer | Self::Journals | Self::Search
+            )
+    }
 }
 
 /// Active modal bottom sheet or drawer presented above the mobile shell.
@@ -366,6 +381,7 @@ pub struct MobileAppState {
     pub search_selection: Range<usize>,
     pub search_reversed: bool,
     pub search_preedit: Option<Range<usize>>,
+    pub search_scroll: FieldScroll,
     pub search_engine: WeightedSearchEngine,
     pub settings: SettingsState,
     pub system_dark: bool,
@@ -374,6 +390,7 @@ pub struct MobileAppState {
     pub drawer_filter_selection: Range<usize>,
     pub drawer_filter_reversed: bool,
     pub drawer_filter_preedit: Option<Range<usize>>,
+    pub drawer_filter_scroll: FieldScroll,
     pub page_session: PageSession,
 }
 

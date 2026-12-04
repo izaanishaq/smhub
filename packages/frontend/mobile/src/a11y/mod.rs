@@ -34,13 +34,16 @@ use self::{
     sheet::insert_sheet_a11y_nodes,
 };
 
-/// Four-edge physical safe-area insets in logical points for accessibility geometry alignment.
+/// Four-edge physical safe-area insets and the software keyboard height in logical points for
+/// accessibility geometry alignment.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SafeAreaMetrics {
     pub left: f32,
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
+    /// Height of the software keyboard over the bottom edge (`0` while it is down).
+    pub keyboard: f32,
 }
 
 /// Build the production accessibility tree for the current mobile shell state and viewport.
@@ -375,10 +378,7 @@ pub fn build_accessibility_tree_with_layout(
             .unwrap_or_else(|| strings.untitled_doc.to_string()),
     };
 
-    let show_tabbar = matches!(
-        state.route,
-        MobileRoute::Home | MobileRoute::Explorer | MobileRoute::Journals | MobileRoute::Search
-    );
+    let show_tabbar = state.route.shows_tabbar(safe.keyboard > 0.0);
 
     if matches!(state.route, MobileRoute::Page(_) | MobileRoute::Settings) {
         let back_id = match state.route {

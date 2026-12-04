@@ -14,7 +14,7 @@ use std::{
 
 use affine_mobile::{
     BackOutcome, MobileBackCoordinator, MobileRoute, MobileSheet, MobileShellView, MobileTab,
-    ThemePreference,
+    NativeSelectionUi, ThemePreference,
 };
 use playground::{FormFactor, PlaygroundTheme};
 use ui::AppContext;
@@ -62,7 +62,16 @@ impl IosEditorRuntime {
             form_factor,
             Some(host),
             move |_, cx| {
-                cx.new(|cx| MobileShellView::with_a11y_sink(state, Arc::new(Mutex::new(sink)), cx))
+                cx.new(|cx| {
+                    let mut shell =
+                        MobileShellView::with_a11y_sink(state, Arc::new(Mutex::new(sink)), cx);
+                    // `UITextInteraction` draws the handles, the caret, and the selection.
+                    shell.set_native_selection_ui(NativeSelectionUi {
+                        native_selection_ui: true,
+                        native_suppresses_gpu_caret_and_selection: true,
+                    });
+                    shell
+                })
             },
             RuntimeRoot::Shell,
         )
@@ -452,7 +461,12 @@ mod tests {
         // A sheet or the drawer above the page owns touches and back: the page editor exposes
         // no input, document positions, or selection until back closes it.
         let page_text = rt.utf16_text();
-        for sheet in [MobileSheet::DocActions, MobileSheet::WorkspaceDrawer] {
+        // An overlay sheet takes the focus from the editor, so the keyboard has no text; the
+        // drawer leaves the focus where it is. `(sheet, the editor keeps the focus)`
+        for (sheet, editor_focus) in [
+            (MobileSheet::DocActions, false),
+            (MobileSheet::WorkspaceDrawer, true),
+        ] {
             open_sheet(&mut rt, sheet);
             // Text and composition edits under the sheet are dropped.
             rt.insert_text(&"LEAK".encode_utf16().collect::<Vec<u16>>());
@@ -464,7 +478,12 @@ mod tests {
                 },
             );
             let _ = rt.render_frame(0.75);
-            assert_eq!(rt.utf16_text(), page_text, "{sheet:?} keeps the page text");
+            let shown = if editor_focus {
+                page_text.clone()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(rt.utf16_text(), shown, "{sheet:?} input text");
             assert!(
                 rt.app.update(|cx| rt.root.editor(cx)).is_none(),
                 "{sheet:?}"
@@ -478,6 +497,8 @@ mod tests {
                 5,
                 "back after {sheet:?} stays on the page"
             );
+            focus_page_text(&mut rt);
+            assert_eq!(rt.utf16_text(), page_text, "{sheet:?} keeps the page text");
         }
 
         // Back leaves the page; the page editor no longer owns input.
@@ -624,5 +645,50 @@ mod tests {
         );
         drop((writer, reader));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scrolled_drawer_filter_maps_caret_rects_and_touches_to_the_same_offsets() {
+        const QUERY: &str = "offline-first collaborative workspace synchronization notes";
+        let mut rt = IosEditorRuntime::new_shell(390.0, 844.0, 3.0, FormFactor::Phone, &launch())
+            .expect("shell runtime");
+        let _ = rt.render_frame(0.1);
+        open_sheet(&mut rt, MobileSheet::WorkspaceDrawer);
+        if let Some(shell) = rt.root.shell() {
+            let _ = rt
+                .app
+                .update(|cx| shell.update(cx, |s, window, cx| window.focus(&s.search_focus, cx)));
+        }
+        rt.insert_text(&QUERY.encode_utf16().collect::<Vec<u16>>());
+        for frame in 0..3 {
+            let _ = rt.render_frame(1.0 + f64::from(frame));
+        }
+        let len = QUERY.encode_utf16().count() as u32;
+        // The caret rect of each offset, given back as a touch, lands on the same offset: the
+        // end of the line, the start of `notes`, and the start of `synchronization`.
+        for offset in [len, len - 5, len - 21] {
+            let rect = rt.caret_rect(offset).expect("caret rect");
+            let touched = rt.closest_offset(AffinePoint {
+                x: rect.x + rect.width / 2.0,
+                y: rect.y + rect.height / 2.0,
+            });
+            assert_eq!(touched, Some(offset), "{rect:?}");
+        }
+        let end = rt.caret_rect(len).expect("caret rect");
+        let location = rt
+            .closest_offset(AffinePoint {
+                x: end.x + end.width / 2.0,
+                y: end.y + end.height / 2.0,
+            })
+            .expect("offset");
+        rt.set_selected_range(AffineUtf16Range {
+            location,
+            length: 0,
+        });
+        rt.insert_text(&"!".encode_utf16().collect::<Vec<u16>>());
+        assert_eq!(
+            String::from_utf16_lossy(&rt.utf16_text()),
+            format!("{QUERY}!")
+        );
     }
 }

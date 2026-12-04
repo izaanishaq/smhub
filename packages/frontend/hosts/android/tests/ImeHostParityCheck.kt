@@ -1,3 +1,5 @@
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputConnection
 import app.affine.pro.host.AffineImeController
 import app.affine.pro.host.AffineSurfaceView
@@ -31,6 +33,7 @@ import app.affine.pro.host.RefreshTransport
 import app.affine.pro.host.Rfc4648Base64
 import app.affine.pro.host.SelectionGestureController
 import app.affine.pro.host.SessionPersistence
+import app.affine.pro.host.ShellBootstrapState
 import app.affine.pro.host.TextLayoutAuthority
 import java.io.File
 import java.net.ServerSocket
@@ -3541,6 +3544,45 @@ fun main() {
       checkEq(views.virtualId("seq33.extra"), null, "seq33 the added node left again")
       views.update(a11yNodes.filter { it.id != "mobile.tab.search" })
       checkEq(views.focusedVirtualId, -1, "seq33 focus on a node that left clears")
+
+      // The last accessibility service stops while a node holds focus: the system clears the
+      // focus, and the host must send no event (the platform throws then). A service that
+      // starts again focuses and clears the same nodes with events.
+      var serviceOn = true
+      val events = mutableListOf<Pair<Int, Int>>()
+      val guarded = ShellAccessibilityViews(
+        accessibilityEnabled = { serviceOn },
+        sendEvent = { id, type ->
+          if (!serviceOn) throw IllegalStateException("Accessibility off. Did you forget to check that?")
+          events += id to type
+        },
+      )
+      guarded.update(a11yNodes)
+      val homeId = guarded.virtualId("mobile.tab.home")
+        ?: throw AssertionError("seq33 Home tab must have a virtual view ID")
+      val focusAction = AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS
+      val clearAction = AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+      val focusedEvent = AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
+      val clearedEvent = AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED
+      // `(service runs, action, focus changes, focused node after, event sent)`
+      listOf(
+        listOf(true, focusAction, true, homeId, focusedEvent),
+        listOf(false, clearAction, true, -1, null),
+        listOf(false, clearAction, false, -1, null),
+        listOf(true, focusAction, true, homeId, focusedEvent),
+        listOf(true, clearAction, true, -1, clearedEvent),
+      ).forEachIndexed { step, row ->
+        serviceOn = row[0] as Boolean
+        events.clear()
+        val changed = guarded.performFocusAction(homeId, row[1] as Int)
+        checkEq(changed, row[2], "seq33 accessibility focus step $step changes the focus")
+        checkEq(guarded.focusedVirtualId, row[3], "seq33 accessibility focus step $step focused node")
+        checkEq(events.map { it.second }, listOfNotNull(row[4]), "seq33 accessibility focus step $step events")
+      }
+      serviceOn = false
+      events.clear()
+      guarded.announce(homeId, AccessibilityEvent.TYPE_VIEW_CLICKED)
+      checkEq(events.isEmpty(), true, "seq33 a click sends no event while accessibility is off")
       checkEq(NativeBridge.nativeShellSetSystemDark(shell, true), true, "seq33 shell follows system dark")
       checkEq(NativeBridge.nativeIsDarkTheme(shell), true, "seq33 shell turns dark")
       checkEq(NativeBridge.nativeShellSetSystemDark(shell, false), true, "seq33 shell follows system light")
@@ -3634,6 +3676,55 @@ fun main() {
         expected,
         "seq33 retry plan for imported=${outcome?.imported} complete=${outcome?.isComplete} mounted=$mounted",
       )
+    }
+
+    // Lifecycle entries (`onResume`, `onNewIntent`): while no shell workspace is mounted (the
+    // mount failed, or the allowlist had no workspace yet), the same activity reads the
+    // allowlist again until a workspace mounts, at most three times in a row, and drains shares
+    // once nothing is left to retry or the retries ran out.
+    // `(mount results of the runs, resumes, bootstrap runs, share drains, mounted)`
+    listOf(
+      listOf(listOf(false, true), 2, 2, 1, true),
+      listOf(listOf(false, false, false, false, false), 5, 4, 2, false),
+      listOf(listOf(null, true), 2, 2, 1, true),
+      listOf(listOf<Boolean?>(null, null, null, null, null), 5, 4, 2, false),
+      listOf(listOf(true), 1, 1, 1, true),
+    ).forEach { row ->
+      @Suppress("UNCHECKED_CAST")
+      val mounts = ArrayDeque(row[0] as List<Boolean?>)
+      val resumes = row[1] as Int
+      val state = ShellBootstrapState(maxAutoRetries = 3)
+      var runs = 0
+      var drains = 0
+      fun bootstrapRun(manual: Boolean) {
+        val run = state.begin(manual) ?: return
+        runs += 1
+        state.finish(run, completeOutcome) { if (mounts.isEmpty()) false else mounts.removeFirst() }
+      }
+      bootstrapRun(manual = true)
+      repeat(resumes) {
+        state.onLifecycleEntry(retry = { bootstrapRun(manual = false) }, drainShares = { drains += 1 })
+      }
+      val label = "seq33 lifecycle mounts=${row[0]} resumes=$resumes"
+      checkEq(runs, row[2], "$label bootstrap runs")
+      checkEq(drains, row[3], "$label share drains")
+      checkEq(state.workspaceMounted, row[4], "$label mounted")
+    }
+    // A manual retry after the automatic retries ran out starts a fresh budget, and an
+    // outcome of a replaced run is dropped.
+    run {
+      val state = ShellBootstrapState(maxAutoRetries = 1)
+      val first = state.begin(manual = true)!!
+      state.finish(first, completeOutcome) { null }
+      val auto = state.begin(manual = false)!!
+      state.finish(auto, completeOutcome) { null }
+      checkEq(state.begin(manual = false), null, "seq33 automatic retries stop at the limit")
+      val manual = state.begin(manual = true)!!
+      checkEq(state.begin(manual = true), null, "seq33 a run in flight blocks another run")
+      checkEq(state.finish(auto, completeOutcome) { true }, false, "seq33 a replaced run is dropped")
+      checkEq(state.finish(manual, completeOutcome) { true }, true, "seq33 the manual retry records its outcome")
+      checkEq(state.workspaceMounted, true, "seq33 the manual retry mounts the workspace")
+      checkEq(state.wantsAutoRetry, false, "seq33 nothing is left to retry")
     }
 
     // A first bootstrap without an allowlist keeps the showcase; a retried bootstrap that

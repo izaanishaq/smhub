@@ -14,7 +14,7 @@ use std::{
 
 use affine_mobile::{
     BackOutcome, MobileBackCoordinator, MobileRoute, MobileSheet, MobileShellView, MobileTab,
-    ThemePreference,
+    NativeSelectionUi, ThemePreference,
 };
 use playground::{FormFactor, PlaygroundTheme};
 use ui::AppContext;
@@ -62,7 +62,17 @@ impl AndroidEditorRuntime {
             form_factor,
             Some(host),
             move |_, cx| {
-                cx.new(|cx| MobileShellView::with_a11y_sink(state, Arc::new(Mutex::new(sink)), cx))
+                cx.new(|cx| {
+                    let mut shell =
+                        MobileShellView::with_a11y_sink(state, Arc::new(Mutex::new(sink)), cx);
+                    // The host draws the handles, the magnifier, and the action mode; the GPU
+                    // keeps the caret and the selection highlight.
+                    shell.set_native_selection_ui(NativeSelectionUi {
+                        native_selection_ui: true,
+                        native_suppresses_gpu_caret_and_selection: false,
+                    });
+                    shell
+                })
             },
             RuntimeRoot::Shell,
         )
@@ -443,13 +453,23 @@ mod tests {
         // A sheet or the drawer above the page owns touches and back: system back closes it
         // before the page editor sees back, and the page editor exposes no caret meanwhile.
         let page_text = rt.utf16_text();
-        for sheet in [MobileSheet::DocActions, MobileSheet::WorkspaceDrawer] {
+        // An overlay sheet takes the focus from the editor, so the keyboard has no text; the
+        // drawer leaves the focus where it is. `(sheet, the editor keeps the focus)`
+        for (sheet, editor_focus) in [
+            (MobileSheet::DocActions, false),
+            (MobileSheet::WorkspaceDrawer, true),
+        ] {
             open_sheet(&mut rt, sheet);
             // Text and composition edits under the sheet are dropped.
             rt.set_composing_text_utf16(&units("ni"), 1);
             rt.commit_text_utf16(&units("LEAK"), 1);
             let _ = rt.render_frame();
-            assert_eq!(rt.utf16_text(), page_text, "{sheet:?} keeps the page text");
+            let shown = if editor_focus {
+                page_text.clone()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(rt.utf16_text(), shown, "{sheet:?} input text");
             assert!(
                 rt.app.update(|cx| rt.root.editor(cx)).is_none(),
                 "{sheet:?}"
@@ -467,6 +487,8 @@ mod tests {
                 5,
                 "back after {sheet:?} stays on the page"
             );
+            focus_page_text(&mut rt);
+            assert_eq!(rt.utf16_text(), page_text, "{sheet:?} keeps the page text");
         }
 
         // Dark mode follows the system while the shell runs.

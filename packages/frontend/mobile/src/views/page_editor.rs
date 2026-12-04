@@ -217,12 +217,23 @@ impl EditorGates {
     }
 }
 
+/// Selection UI that a native host draws over the embedded editor. Web and tests keep the
+/// default, where the GPU editor draws all of it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NativeSelectionUi {
+    /// The host shows the system selection handles, magnifier, and edit menu.
+    pub native_selection_ui: bool,
+    /// The host also draws the caret and the selection highlight (iOS `UITextInteraction`).
+    pub native_suppresses_gpu_caret_and_selection: bool,
+}
+
 /// Create the embedded `Entity<PlaygroundView>` configured for the mobile shell.
 pub(super) fn create_mobile_playground(
     theme: ThemeMode,
     viewport_w: f32,
     mode: PlaygroundMode,
     gates: EditorGates,
+    selection_ui: NativeSelectionUi,
     shared: Rc<RefCell<MobileDirShared>>,
     cx: &mut Context<super::MobileShellView>,
 ) -> Entity<PlaygroundView> {
@@ -241,6 +252,9 @@ pub(super) fn create_mobile_playground(
     options.page_readonly = gates.page;
     options.edgeless_readonly = gates.edgeless;
     options.database_readonly = gates.page;
+    options.native_selection_ui = selection_ui.native_selection_ui;
+    options.native_suppresses_gpu_caret_and_selection =
+        selection_ui.native_suppresses_gpu_caret_and_selection;
 
     let open_shared = shared.clone();
     cx.new(|cx| {
@@ -360,6 +374,7 @@ pub(super) struct EmbeddedPageEditor {
     last_doc_rev: u64,
     /// Gates last applied to the editor; `None` until the first sync of a new editor.
     applied_gates: Option<EditorGates>,
+    selection_ui: NativeSelectionUi,
     syncing: Rc<std::cell::Cell<bool>>,
     _observer: Option<ui::Subscription>,
 }
@@ -367,6 +382,23 @@ pub(super) struct EmbeddedPageEditor {
 impl EmbeddedPageEditor {
     pub(super) fn entity(&self) -> Option<&Entity<PlaygroundView>> {
         self.entity.as_ref()
+    }
+
+    /// Use `selection_ui` from the next sync on. The options of an editor are fixed when it is
+    /// made, so a change drops the current editor.
+    pub(super) fn set_selection_ui(&mut self, selection_ui: NativeSelectionUi) {
+        if self.selection_ui != selection_ui {
+            self.selection_ui = selection_ui;
+            self.drop_editor();
+        }
+    }
+
+    fn drop_editor(&mut self) {
+        self.entity = None;
+        self._observer = None;
+        self.loaded_doc = None;
+        self.applied_gates = None;
+        self.last_seen_view_sv.clear();
     }
 
     pub(super) fn drain_events(&self, state: &mut MobileAppState, now_ms: f64) {
@@ -424,11 +456,7 @@ impl EmbeddedPageEditor {
             .as_ref()
             .is_some_and(|e| e.read(cx).form_factor() != form_factor)
         {
-            self.entity = None;
-            self._observer = None;
-            self.loaded_doc = None;
-            self.applied_gates = None;
-            self.last_seen_view_sv.clear();
+            self.drop_editor();
         }
 
         let entity = if let Some(existing) = self.entity.clone() {
@@ -439,6 +467,7 @@ impl EmbeddedPageEditor {
                 content_w,
                 mode,
                 gates,
+                self.selection_ui,
                 self.dir.clone(),
                 cx,
             );
