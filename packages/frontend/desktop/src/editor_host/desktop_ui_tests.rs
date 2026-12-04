@@ -286,8 +286,8 @@ fn settings_modal_keyboard_navigation_shows_focus_rings_and_configures_editor_fo
     desktop.evidence("after-settings-focus-editor-light.png");
     desktop.key("enter");
 
-    // Tab across Shortcuts, Preference, Storage, About, Page, Edgeless, Sans -> Serif.
-    for _ in 0..8 {
+    // Tab across Shortcuts, Preference, Properties, Storage, About, Page, Edgeless, Sans -> Serif.
+    for _ in 0..9 {
         desktop.key("tab");
     }
     desktop.inspect(|_, window, _| {
@@ -429,7 +429,7 @@ fn settings_modal_keyboard_navigation_shows_focus_rings_and_configures_editor_fo
             0
         );
     });
-    for _ in 0..7 {
+    for _ in 0..8 {
         desktop.key("tab");
     }
     desktop.inspect(|_, window, _| {
@@ -465,11 +465,11 @@ fn settings_modal_keyboard_tab_scrolls_offscreen_controls_into_view_on_short_win
         state.open_settings();
         let desktop = Desktop::new_sized(state, w, h);
 
-        // Select Editor tab in compact header (Appearance -> Editor -> Enter), then step past 4 remaining nav tabs.
+        // Select Editor tab in compact header (Appearance -> Editor -> Enter), then step past 5 remaining nav tabs.
         desktop.key("tab");
         desktop.key("tab");
         desktop.key("enter");
-        for _ in 0..4 {
+        for _ in 0..5 {
             desktop.key("tab");
         }
         for (id, top_strip) in editor_stops {
@@ -556,7 +556,7 @@ fn settings_modal_keyboard_tab_scrolls_offscreen_controls_into_view_on_short_win
     let mut wide_short = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
     wide_short.open_settings();
     let short_nav = Desktop::new_sized(wide_short, 800, 260);
-    for _ in 0..6 {
+    for _ in 0..7 {
         short_nav.key("tab");
     }
     short_nav.inspect(|_, window, _| {

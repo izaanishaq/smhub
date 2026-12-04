@@ -14,10 +14,11 @@ use affine_client::{
 
 use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
-    workspace_db::{FolderRow, WorkspaceDb},
+    workspace_db::{FolderRow, USERDATA_TABLE_NAMES, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb},
 };
 use serde::{Deserialize, Serialize};
 
+pub use backup::WorkspaceBackup;
 use blocksuite_playground_doc::{
     read::PageSnapshot, session::PageDocSession, try_random_client_id,
 };
@@ -27,6 +28,7 @@ pub(crate) use explorer_prefs::{
     ExplorerPropertySnapshot, ExplorerRouteScope, ExplorerViewMode, RouteExplorerState,
 };
 pub(crate) use load::{LoadedWorkspace, load_workspace};
+pub use properties::TemplateDocSettings;
 pub(crate) use skeleton::{build_basic_doc_session, populate_note_and_surface_ids};
 pub use views::DerivedWork;
 pub(crate) use views::{
@@ -190,7 +192,7 @@ pub struct WorkspaceBucket {
 }
 
 impl WorkspaceBucket {
-    fn empty_for_workspace(workspace_id: &str) -> Option<Self> {
+    pub(crate) fn empty_for_workspace(workspace_id: &str) -> Option<Self> {
         let client_id = try_random_client_id().ok()?;
         let mut db = WorkspaceDb::new(workspace_id, "local-user", client_id);
         let _ = db.initialize_meta();
@@ -257,6 +259,80 @@ impl DesktopDocStore {
         self.workspace_buckets.insert(old_idx, incoming);
         self.active_workspace_idx = index;
         self.folders_changed();
+        self.sync_active_workspace_name_from_root();
+    }
+
+    pub(crate) fn workspace_doc_ids(&self) -> Vec<String> {
+        let ws = self.active_workspace();
+        let user_id = self.directory.db().user_id();
+        let mut ids = Vec::with_capacity(
+            1 + WORKSPACE_DB_TABLE_NAMES.len() + USERDATA_TABLE_NAMES.len() + self.docs.len(),
+        );
+        ids.push(ws.id.clone());
+        ids.extend(WORKSPACE_DB_TABLE_NAMES.iter().map(|t| t.local_doc_id()));
+        ids.extend(USERDATA_TABLE_NAMES.iter().map(|t| t.local_doc_id(user_id)));
+        ids.extend(self.docs.keys().cloned());
+        ids
+    }
+
+    /// Remove the active non-readonly workspace and switch to a remaining one, or rebuild a clean
+    /// default local workspace when removing the last workspace.
+    pub fn delete_active_workspace(&mut self) -> Option<String> {
+        if self.is_readonly_sqlite() || self.workspaces.is_empty() {
+            return None;
+        }
+        let deleted_idx = self.active_workspace_idx;
+        let deleted_id = self.workspaces[deleted_idx].id.clone();
+        if self.workspaces.len() > 1 {
+            let next_idx = if deleted_idx == 0 { 1 } else { 0 };
+            self.switch_workspace(next_idx);
+            self.workspace_buckets.remove(&deleted_idx);
+            let old_buckets = std::mem::take(&mut self.workspace_buckets);
+            for (idx, bucket) in old_buckets {
+                let new_idx = if idx > deleted_idx { idx - 1 } else { idx };
+                self.workspace_buckets.insert(new_idx, bucket);
+            }
+            self.workspaces.remove(deleted_idx);
+            if self.active_workspace_idx > deleted_idx {
+                self.active_workspace_idx -= 1;
+            }
+            self.touch_meta();
+        } else {
+            self.next_seq += 1;
+            let seq = self.next_seq;
+            let new_id = if deleted_id == "ws-local-default" {
+                format!("ws-local-default-{seq}")
+            } else {
+                "ws-local-default".to_owned()
+            };
+            let mut bucket = WorkspaceBucket::empty_for_workspace(&new_id)?;
+            if let Some(diff) = mutations::write_root_workspace_name(
+                bucket.directory.db().root(),
+                "Local Workspace",
+            ) {
+                let _ = bucket.directory.db_mut().apply_remote_root_update(&diff);
+            }
+            let _ = bucket.directory.db_mut().drain_pending_updates();
+            self.unbind_writer();
+            self.workspace_buckets.clear();
+            self.workspaces = vec![DesktopWorkspace {
+                id: new_id,
+                name: "Local Workspace".into(),
+                kind: WorkspaceKind::Local,
+                synced: true,
+            }];
+            self.active_workspace_idx = 0;
+            self.directory = bucket.directory;
+            self.docs = bucket.docs;
+            self.folder_rows = bucket.folder_rows;
+            *self.folder_cache.get_mut() = bucket.folder_cache;
+            self.collections = bucket.collections;
+            self.tag_colors = bucket.tag_colors;
+            self.link_graph = bucket.link_graph;
+            self.reindex_all();
+            self.touch_meta();
+        }
+        Some(deleted_id)
     }
 
     pub fn page_titles(&self) -> BTreeMap<String, String> {
@@ -495,6 +571,7 @@ impl DesktopDocStore {
     }
 }
 
+mod backup;
 mod database_backlinks;
 mod explorer_prefs;
 mod hydration;
@@ -506,5 +583,6 @@ mod reorder;
 #[cfg(test)]
 pub(crate) use navigation::tests::LocalUpdates;
 mod skeleton;
+mod template;
 mod views;
 mod writer;

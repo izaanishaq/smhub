@@ -326,14 +326,7 @@ impl DesktopShellView {
                 cx.stop_propagation();
             }
         } else if matches!(self.state.modal, Some(DesktopModal::Settings)) {
-            let m = &event.keystroke.modifiers;
-            let plain = !m.control && !m.alt && !m.platform;
-            if (matches!(
-                event.keystroke.key.as_str(),
-                "left" | "down" | "right" | "up" | "home" | "end" | "enter" | "space"
-            ) && !m.modified())
-                || (event.keystroke.key == "tab" && plain)
-            {
+            if self.settings_focus.contains_focused(window, cx) {
                 return;
             }
             if event.keystroke.key == "escape" {

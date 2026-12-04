@@ -1,12 +1,134 @@
 //! Desktop appearance and creation preferences.
 
-use affine_store::directory::DocMode;
+use affine_client::{HostKind, WorkspaceSession, i18n::find_language};
+use affine_store::{
+    directory::DocMode,
+    workspace_db::{PendingDocUpdate, WorkspaceDb},
+};
+use blocksuite_playground_doc::try_random_client_id;
 
 use super::DesktopShellView;
 use crate::{
     doc_store::PageWidth,
+    split_view::{DesktopRoute, DocViewMode, SplitLayout},
     state::{EditorFontPreferences, ThemePreference},
 };
+
+#[cfg(target_arch = "wasm32")]
+const LANGUAGE_STORAGE_KEY: &str = "affine.desktop.language";
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct NativePreferences {
+    #[serde(default)]
+    language: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn default_prefs_path() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("AFFINE_DESKTOP_PREFS_PATH").filter(|v| !v.is_empty())
+    {
+        return Some(std::path::PathBuf::from(explicit));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(xdg)
+                    .join("affine-desktop")
+                    .join("preferences.json"),
+            );
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(local)
+                    .join("affine-desktop")
+                    .join("preferences.json"),
+            );
+        }
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        #[cfg(target_os = "macos")]
+        {
+            Some(
+                std::path::PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("affine-desktop")
+                    .join("preferences.json"),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Some(
+                std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("affine-desktop")
+                    .join("preferences.json"),
+            )
+        }
+    }
+}
+
+pub(crate) fn load_language_from(path: Option<&std::path::Path>) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        crate::wasm_entry::web_local_storage_get(LANGUAGE_STORAGE_KEY)
+            .and_then(|code| find_language(&code).map(|meta| meta.code.to_owned()))
+            .unwrap_or_else(|| "en".to_owned())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(path) = path else {
+            return "en".to_owned();
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return "en".to_owned();
+        };
+        serde_json::from_str::<NativePreferences>(&raw)
+            .ok()
+            .and_then(|prefs| find_language(&prefs.language).map(|meta| meta.code.to_owned()))
+            .unwrap_or_else(|| "en".to_owned())
+    }
+}
+
+pub(crate) fn save_language_to(path: Option<&std::path::Path>, code: &str) -> String {
+    let canonical = find_language(code)
+        .map(|meta| meta.code)
+        .unwrap_or("en")
+        .to_owned();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        crate::wasm_entry::web_local_storage_set(LANGUAGE_STORAGE_KEY, &canonical);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = path
+        && let Ok(bytes) = serde_json::to_vec_pretty(&NativePreferences {
+            language: canonical.clone(),
+        })
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let nonce = try_random_client_id().unwrap_or(0);
+        let tmp = path.with_extension(format!("tmp.{}.{nonce:x}", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::write(path, &bytes);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(path, &bytes);
+        }
+    }
+    canonical
+}
 
 impl DesktopShellView {
     #[cfg(target_arch = "wasm32")]
@@ -90,5 +212,146 @@ impl DesktopShellView {
         if self.state.theme != previous {
             cx.notify();
         }
+    }
+
+    pub(crate) fn rename_active_workspace(
+        &mut self,
+        new_name: &str,
+        cx: &mut ui::Context<Self>,
+    ) -> bool {
+        if !self.state.store.rename_workspace(new_name) {
+            return false;
+        }
+        self.flush_persistence();
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn delete_active_workspace(&mut self, cx: &mut ui::Context<Self>) -> bool {
+        if self.state.store.is_readonly_sqlite() {
+            return false;
+        }
+        self.sync_editors(cx);
+        let doc_ids = self.state.store.workspace_doc_ids();
+        let was_last = self.state.store.workspaces.len() <= 1;
+        #[cfg(not(target_family = "wasm"))]
+        if self.disconnect_workspace().is_err() {
+            return false;
+        }
+        let Some(deleted_id) = self.state.store.delete_active_workspace() else {
+            return false;
+        };
+        self.state.parked_layouts.remove(&deleted_id);
+        let next_ws = self.state.store.active_workspace().id.clone();
+        if was_last {
+            self.state.parked_layouts.clear();
+            self.state.split = SplitLayout::single(
+                self.state.current_scope(),
+                DesktopRoute::AllDocs,
+                DocViewMode::Page,
+            );
+        } else {
+            let next_layout = self
+                .state
+                .parked_layouts
+                .remove(&next_ws)
+                .unwrap_or_else(|| {
+                    let route = self
+                        .state
+                        .store
+                        .visible_docs()
+                        .first()
+                        .map_or(DesktopRoute::AllDocs, |doc| {
+                            DesktopRoute::Doc(doc.id.clone())
+                        });
+                    SplitLayout::single(self.state.current_scope(), route, DocViewMode::Page)
+                });
+            self.state.split = next_layout;
+        }
+        self.state.peek_view.close();
+        self.state.sidebar.scroll_y = 0.0;
+        self.state.sidebar.expanded_groups.clear();
+        self.state.reconcile_doc_routes();
+        if let Some(local) = &mut self.local {
+            local.workspaces.sessions.borrow_mut().remove(&deleted_id);
+            for doc_id in &doc_ids {
+                local.workspaces.store.delete_doc(&deleted_id, doc_id);
+            }
+            local.workspaces.store.set_tabs(&deleted_id, "");
+            local.workspaces.store.set_explorer_prefs(&deleted_id, "");
+            if was_last
+                && let Ok(client_id) = try_random_client_id()
+                && let Ok(root_bytes) = self.state.store.directory.db().root().encode_update_v1()
+                && let Ok(mut db) = WorkspaceDb::from_root_update_v1(
+                    &next_ws,
+                    "local-user",
+                    client_id,
+                    &root_bytes,
+                    &[],
+                )
+            {
+                let _ = db.drain_pending_updates();
+                let host_kind = if self.state.web_chrome {
+                    HostKind::Web
+                } else {
+                    HostKind::Native
+                };
+                if let Ok(mut session) = WorkspaceSession::from_local_workspace_db(
+                    db,
+                    client_id,
+                    host_kind,
+                    self.state.logical_clock_ms,
+                ) {
+                    session.enqueue_pending_persist_updates(vec![PendingDocUpdate {
+                        doc_id: next_ws.clone(),
+                        update: root_bytes,
+                    }]);
+                    local.workspaces.sessions.borrow_mut().insert(
+                        next_ws,
+                        super::local_workspace::LocalSession::new(session, Default::default()),
+                    );
+                }
+            }
+            local.bound = None;
+            self.save_local_workspaces();
+            self.sync_explorer_prefs(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn set_display_language(
+        &mut self,
+        code: &str,
+        cx: &mut ui::Context<Self>,
+    ) -> String {
+        let canonical = save_language_to(self.state.prefs_path.as_deref(), code);
+        if self.state.display_language != canonical {
+            self.state.display_language = canonical.clone();
+            cx.notify();
+        }
+        canonical
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn export_active_workspace_backup(
+        &mut self,
+        cx: &mut ui::Context<Self>,
+    ) -> anyhow::Result<crate::doc_store::WorkspaceBackup> {
+        self.sync_editors(cx);
+        let ws_id = self.state.store.active_workspace().id.clone();
+        let mut blobs = std::collections::BTreeMap::new();
+        if let Some(local) = &self.local {
+            for (key, bytes) in local.workspaces.store.load_blobs(&ws_id) {
+                blobs.insert(key, (*bytes).clone());
+            }
+        }
+        for (key, bytes) in self.editor_host.workspace_blobs_snapshot(&ws_id) {
+            blobs.insert(key, bytes);
+        }
+        let now_ms = self.state.logical_clock_ms;
+        self.state
+            .store
+            .export_workspace_backup_with_blobs(&blobs, now_ms)
     }
 }

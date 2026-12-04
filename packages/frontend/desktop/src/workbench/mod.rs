@@ -5,7 +5,8 @@
 mod connected_workspace;
 mod interaction;
 mod local_workspace;
-mod preferences;
+pub(crate) mod preferences;
+mod registry;
 mod search_input;
 mod topbar;
 
@@ -14,6 +15,8 @@ mod peek_lifecycle_tests;
 
 pub(crate) use local_workspace::StoredBlobs;
 pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWorkspaces};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use registry::LOCAL_REGISTRY_WORKSPACE_ID;
 
 use blocksuite_editor::inline_input::Utf16ImeBuffer;
 pub(crate) use interaction::backdrop;

@@ -18,22 +18,20 @@ use std::{
 };
 
 use affine_client::{HostKind, WorkspaceSession};
-use affine_store::{
-    directory::WorkspaceDirectory,
-    workspace_db::{PendingDocUpdate, WorkspaceDb, WorkspaceDbTableName},
+use affine_store::workspace_db::{
+    PendingDocUpdate, UserdataTableName, WorkspaceDb, WorkspaceDbTableName,
 };
 use anyhow::{Context as _, Result, anyhow};
 use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
 use ui::{Context, Entity};
 use ui_tokens::ThemeMode;
 
-use super::{DesktopAppState, DesktopShellView, topbar::SavedTabs};
+use super::{DesktopAppState, DesktopShellView, registry, topbar::SavedTabs};
 use crate::{
     doc_store::{
         DesktopDocStore, ExplorerPrefsStore, LoadedWorkspace, PendingUpdates, SessionWriter,
         load_workspace, merge_pending_updates,
     },
-    showcase::SHOWCASE_WORKSPACE_ID,
     split_view::DesktopRoute,
 };
 
@@ -101,13 +99,31 @@ pub trait LocalDocStore {
     }
 }
 
-struct LocalSession {
-    session: Arc<Mutex<WorkspaceSession>>,
-    pending: PendingUpdates,
-    blobs: RefCell<LocalBlobs>,
+pub(super) struct LocalSession {
+    pub(super) session: Arc<Mutex<WorkspaceSession>>,
+    pub(super) pending: PendingUpdates,
+    pub(super) blobs: RefCell<LocalBlobs>,
     // Document writes that wait for the media writes of the workspace, one entry per
     // document in the order of its first write.
     deferred: RefCell<Vec<DeferredDoc>>,
+}
+
+impl LocalSession {
+    pub(super) fn new(session: WorkspaceSession, submitted: StoredBlobs) -> Self {
+        Self {
+            session: Arc::new(Mutex::new(session)),
+            pending: PendingUpdates::default(),
+            blobs: RefCell::new(LocalBlobs {
+                submitted: submitted
+                    .iter()
+                    .map(|(source, bytes)| (source.clone(), Arc::downgrade(bytes)))
+                    .collect(),
+                pending: StoredBlobs::new(),
+                paused: false,
+            }),
+            deferred: RefCell::default(),
+        }
+    }
 }
 
 /// A queued deletion followed by the updates that came after it.
@@ -191,7 +207,7 @@ fn defer_writes(
     }
 }
 
-struct LocalBlobs {
+pub(super) struct LocalBlobs {
     // The host may still have this data in its write queue. The editor host keeps the
     // current bytes of each source, so a replaced or dropped buffer is freed at once.
     submitted: BTreeMap<String, Weak<Vec<u8>>>,
@@ -210,8 +226,8 @@ impl LocalBlobs {
 
 /// The sessions of the local workspaces and the store that keeps them.
 pub struct LocalWorkspaces {
-    store: Rc<dyn LocalDocStore>,
-    sessions: BTreeMap<String, LocalSession>,
+    pub(super) store: Rc<dyn LocalDocStore>,
+    pub(super) sessions: RefCell<BTreeMap<String, LocalSession>>,
     now_ms: Box<dyn Fn() -> i64>,
 }
 
@@ -219,14 +235,15 @@ impl LocalWorkspaces {
     /// Flush queued changes now, including writes that paused after a failure.
     pub fn save(&self) {
         self.save_queued(true);
-        if !self.sessions.is_empty() {
+        if !self.sessions.borrow().is_empty() {
             self.store.retry_blob_writes();
         }
     }
 
     fn save_queued(&self, flush: bool) {
         let now_ms = (self.now_ms)();
-        for (workspace_id, local) in &self.sessions {
+        let sessions = self.sessions.borrow();
+        for (workspace_id, local) in sessions.iter() {
             let (updates, deleted) = {
                 let mut session = local.session.lock().unwrap_or_else(|e| e.into_inner());
                 if merge_pending_updates(&local.pending, &mut session, now_ms).is_err() {
@@ -289,7 +306,7 @@ impl LocalWorkspaces {
     }
 
     pub(crate) fn record_blob(&self, workspace_id: &str, blob_id: String, bytes: Arc<Vec<u8>>) {
-        if let Some(local) = self.sessions.get(workspace_id) {
+        if let Some(local) = self.sessions.borrow().get(workspace_id) {
             let mut blobs = local.blobs.borrow_mut();
             let queued = match blobs.pending.get(&blob_id) {
                 Some(pending) => *pending == bytes,
@@ -304,7 +321,8 @@ impl LocalWorkspaces {
     }
 
     fn writer(&self, workspace_id: &str) -> Option<SessionWriter> {
-        let local = self.sessions.get(workspace_id)?;
+        let sessions = self.sessions.borrow();
+        let local = sessions.get(workspace_id)?;
         Some(SessionWriter::new(
             workspace_id,
             local.session.clone(),
@@ -318,11 +336,12 @@ impl LocalWorkspaces {
 type SavedView = (String, u64, DesktopRoute);
 
 pub(super) struct LocalBinding {
-    workspaces: Rc<LocalWorkspaces>,
-    bound: Option<String>,
+    pub(super) workspaces: Rc<LocalWorkspaces>,
+    pub(super) bound: Option<String>,
     saved: Option<SavedView>,
     /// The workspace and the JSON of its app tabs at the last save.
     saved_tabs: Option<(String, String)>,
+    saved_registry: Option<Vec<u8>>,
     _timer: ui::Task<()>,
 }
 
@@ -342,6 +361,7 @@ fn merge_frames<T: AsRef<[u8]>>(frames: &[T]) -> Result<Vec<u8>> {
 struct MergedWorkspace {
     root: Vec<u8>,
     tables: Vec<(WorkspaceDbTableName, Vec<u8>)>,
+    userdata: Vec<(UserdataTableName, Vec<u8>)>,
     pages: BTreeMap<String, Vec<u8>>,
 }
 
@@ -360,9 +380,18 @@ impl MergedWorkspace {
             .into_iter()
             .filter_map(|table| merged.remove(&table.local_doc_id()).map(|b| (table, b)))
             .collect();
+        let settings_key = merged
+            .keys()
+            .find(|id| id.starts_with("userdata$") && id.ends_with("$settings"))
+            .cloned();
+        let settings = settings_key.and_then(|key| merged.remove(&key));
         Ok(Self {
             root,
             tables,
+            userdata: settings
+                .map(|b| (UserdataTableName::Settings, b))
+                .into_iter()
+                .collect(),
             pages: merged,
         })
     }
@@ -377,6 +406,10 @@ impl MergedWorkspace {
                 tables.push((table, doc.encode_update_v1()?));
             }
         }
+        let mut userdata = Vec::new();
+        if let Some(doc) = db.userdata_table(UserdataTableName::Settings) {
+            userdata.push((UserdataTableName::Settings, doc.encode_update_v1()?));
+        }
         let mut pages = BTreeMap::new();
         for (id, entry) in &store.docs {
             pages.insert(id.clone(), entry.session.encode_update_v1()?);
@@ -384,6 +417,7 @@ impl MergedWorkspace {
         Ok(Self {
             root,
             tables,
+            userdata,
             pages,
         })
     }
@@ -394,8 +428,18 @@ impl MergedWorkspace {
             .iter()
             .map(|(table, bytes)| (*table, bytes.as_slice()))
             .collect();
-        WorkspaceDb::from_root_update_v1(space_id, "local-user", client_id, &self.root, &tables)
-            .with_context(|| format!("failed to decode workspace root `{space_id}`"))
+        let mut db = WorkspaceDb::from_root_update_v1(
+            space_id,
+            "local-user",
+            client_id,
+            &self.root,
+            &tables,
+        )
+        .with_context(|| format!("failed to decode workspace root `{space_id}`"))?;
+        for (table, bytes) in &self.userdata {
+            db.load_userdata_table(*table, bytes)?;
+        }
+        Ok(db)
     }
 
     /// A session that holds the root, the tables, and every page.
@@ -420,6 +464,11 @@ impl MergedWorkspace {
             self.tables
                 .into_iter()
                 .map(|(t, b)| doc(t.local_doc_id(), b)),
+        );
+        out.extend(
+            self.userdata
+                .into_iter()
+                .map(|(t, b)| doc(t.local_doc_id("local-user"), b)),
         );
         out.extend(self.pages.into_iter().map(|(id, b)| doc(id, b)));
         out
@@ -484,25 +533,14 @@ impl DesktopAppState {
         today_date: &str,
         now_ms: i64,
     ) -> Result<(Self, Vec<(String, WorkspaceSession)>)> {
-        let seeded = stored
-            .get(SHOWCASE_WORKSPACE_ID)
-            .is_none_or(|docs| docs.is_empty());
-        let mut store = if seeded {
-            DesktopDocStore::seed_showcase(today_date)
-        } else {
-            let client_id = try_random_client_id()?;
-            DesktopDocStore::showcase_shell(WorkspaceDirectory::new(WorkspaceDb::new(
-                SHOWCASE_WORKSPACE_ID,
-                "local-user",
-                client_id,
-            )))
-        };
+        let (mut store, seeded) = registry::init_local_store(stored, today_date)?;
         let mut sessions = Vec::new();
         for index in 0..store.workspaces.len() {
             store.switch_workspace(index);
             let id = store.active_workspace().id.clone();
             let session = open_active_workspace(&mut store, stored.get(&id), now_ms)
                 .with_context(|| format!("failed to open workspace `{id}`"))?;
+            store.sync_active_workspace_name_from_root();
             sessions.push((id, session));
         }
         store.switch_workspace(0);
@@ -549,28 +587,17 @@ impl DesktopShellView {
         let start = clock.now();
         let readonly = self.state.store.is_readonly_sqlite();
         let workspaces = Rc::new(LocalWorkspaces {
-            sessions: sessions
-                .into_iter()
-                .filter(|_| !readonly)
-                .map(|(id, session)| {
-                    let submitted = initial_blobs.remove(&id).unwrap_or_default();
-                    self.editor_host.seed_workspace_blobs(&id, &submitted);
-                    let local = LocalSession {
-                        session: Arc::new(Mutex::new(session)),
-                        pending: PendingUpdates::default(),
-                        blobs: RefCell::new(LocalBlobs {
-                            submitted: submitted
-                                .iter()
-                                .map(|(source, bytes)| (source.clone(), Arc::downgrade(bytes)))
-                                .collect(),
-                            pending: StoredBlobs::new(),
-                            paused: false,
-                        }),
-                        deferred: RefCell::default(),
-                    };
-                    (id, local)
-                })
-                .collect(),
+            sessions: RefCell::new(
+                sessions
+                    .into_iter()
+                    .filter(|_| !readonly)
+                    .map(|(id, session)| {
+                        let submitted = initial_blobs.remove(&id).unwrap_or_default();
+                        self.editor_host.seed_workspace_blobs(&id, &submitted);
+                        (id, LocalSession::new(session, submitted))
+                    })
+                    .collect(),
+            ),
             store,
             now_ms: {
                 let clock = clock.clone();
@@ -603,6 +630,7 @@ impl DesktopShellView {
             bound: None,
             saved: None,
             saved_tabs: None,
+            saved_registry: None,
             _timer: cx.spawn(async move |view, cx| {
                 loop {
                     clock.timer(Self::LOCAL_SAVE_INTERVAL).await;
@@ -649,6 +677,11 @@ impl DesktopShellView {
         } else {
             local.workspaces.save_queued(false);
         }
+        registry::sync_registry_update(
+            &mut local.saved_registry,
+            local.workspaces.store.as_ref(),
+            &store.workspaces,
+        );
         let route = self.state.split.active().active_route();
         let view = (active.clone(), store.derived.meta_rev, route.clone());
         if local
@@ -673,10 +706,15 @@ impl DesktopShellView {
     /// Save at once when the active workspace, its document list, or the active route
     /// changed since the last save.
     pub(super) fn save_local_workspaces_if_changed(&mut self) {
-        let Some(local) = &self.local else {
+        let Some(local) = &mut self.local else {
             return;
         };
         let store = &self.state.store;
+        registry::sync_registry_update(
+            &mut local.saved_registry,
+            local.workspaces.store.as_ref(),
+            &store.workspaces,
+        );
         let route = self.state.split.active().active_route();
         let unchanged = local.saved.as_ref().is_some_and(|(id, rev, saved_route)| {
             *id == store.active_workspace().id
@@ -767,7 +805,7 @@ mod tests {
     use ui::{AppContext as _, Application, Entity, HeadlessPlatform};
 
     use super::*;
-    use crate::showcase::SHOWCASE_WORKSPACE_IDS;
+    use crate::showcase::{SHOWCASE_WORKSPACE_ID, SHOWCASE_WORKSPACE_IDS};
 
     thread_local! {
         static MERGE_WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
@@ -1888,7 +1926,8 @@ mod tests {
                         last += elapsed;
                         last_bytes += bytes;
                     }
-                    let deferred = bound.sessions[SHOWCASE_WORKSPACE_ID].deferred.borrow();
+                    let sessions = bound.sessions.borrow();
+                    let deferred = sessions[SHOWCASE_WORKSPACE_ID].deferred.borrow();
                     let doc = deferred.iter().find(|doc| doc.doc_id == DOC).unwrap();
                     assert!(doc.updates.len() <= 9, "edit {}", i + 1);
                 }
@@ -1905,7 +1944,8 @@ mod tests {
                 assert_eq!(frames(SHOWCASE_WORKSPACE_ID, DOC), stored_frames);
                 assert!(local.holds(SHOWCASE_WORKSPACE_ID, "doc-legacy-draft"));
                 {
-                    let deferred = bound.sessions[SHOWCASE_WORKSPACE_ID].deferred.borrow();
+                    let sessions = bound.sessions.borrow();
+                    let deferred = sessions[SHOWCASE_WORKSPACE_ID].deferred.borrow();
                     let ids: Vec<_> = deferred.iter().map(|doc| doc.doc_id.as_str()).collect();
                     assert!(ids.contains(&DOC), "{ids:?}");
                     for doc in deferred.iter() {
@@ -1928,7 +1968,7 @@ mod tests {
                 assert_eq!(frames(SHOWCASE_WORKSPACE_ID, DOC), stored_frames + 1);
                 assert!(!local.holds(SHOWCASE_WORKSPACE_ID, "doc-legacy-draft"));
                 assert!(
-                    bound.sessions[SHOWCASE_WORKSPACE_ID]
+                    bound.sessions.borrow()[SHOWCASE_WORKSPACE_ID]
                         .deferred
                         .borrow()
                         .is_empty()
@@ -1980,7 +2020,7 @@ mod tests {
                     stored_frames + EDITS
                 );
                 assert!(
-                    bound.sessions[SHOWCASE_WORKSPACE_ID]
+                    bound.sessions.borrow()[SHOWCASE_WORKSPACE_ID]
                         .deferred
                         .borrow()
                         .is_empty()
@@ -2107,5 +2147,107 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains(SHOWCASE_WORKSPACE_ID));
+    }
+
+    #[test]
+    fn deleting_default_workspace_persists_remaining_scratch_across_cold_reopen() {
+        use crate::editor_host::tests::open_test_shell;
+
+        let local = Rc::new(MemoryStore::default());
+        let (state, sessions) = open(&local);
+        let (platform, app, window, _) = open_test_shell(state, 1280, 800);
+        let bound = app.update(|cx| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let bound = shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                    assert_eq!(
+                        shell.state.store.active_workspace().id,
+                        SHOWCASE_WORKSPACE_ID
+                    );
+                    assert!(shell.delete_active_workspace(cx));
+                    assert_eq!(
+                        shell.state.store.active_workspace().id,
+                        SHOWCASE_WORKSPACE_IDS[1]
+                    );
+                    bound
+                })
+                .unwrap()
+        });
+        platform.run_until_parked();
+        bound.save();
+
+        let (reopened, _) = open(&local);
+        assert_eq!(reopened.store.workspaces.len(), 1);
+        assert_eq!(
+            reopened.store.active_workspace().id,
+            SHOWCASE_WORKSPACE_IDS[1]
+        );
+    }
+
+    #[test]
+    fn deleting_all_workspaces_persists_fallback_default_with_new_doc_across_cold_reopen() {
+        use crate::editor_host::tests::open_test_shell;
+        use blocksuite_playground_doc::read::BlockContent;
+
+        let local = Rc::new(MemoryStore::default());
+        let (state, sessions) = open(&local);
+        let (platform, app, window, _) = open_test_shell(state, 1280, 800);
+        let (bound, fallback_id, doc_id) = app.update(|cx| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let bound = shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                    assert!(shell.delete_active_workspace(cx));
+                    assert!(shell.delete_active_workspace(cx));
+                    let fallback_id = shell.state.store.active_workspace().id.clone();
+                    assert_eq!(fallback_id, "ws-local-default");
+                    let doc_id = shell.state.store.create_doc(
+                        "Fresh Fallback",
+                        affine_store::directory::DocMode::Page,
+                        None,
+                        NOW_MS + 100,
+                    );
+                    assert!(
+                        shell
+                            .state
+                            .store
+                            .append_paragraph(&doc_id, "Survives cold reopen", NOW_MS + 101)
+                            .is_some()
+                    );
+                    shell.flush_persistence();
+                    (bound, fallback_id, doc_id)
+                })
+                .unwrap()
+        });
+        platform.run_until_parked();
+        bound.save();
+
+        let (mut reopened, _) = open(&local);
+        assert_eq!(reopened.store.workspaces.len(), 1);
+        assert_eq!(reopened.store.active_workspace().id, fallback_id);
+        reopened
+            .store
+            .ensure_doc_hydrated(&doc_id)
+            .expect("hydrate fallback doc");
+        let entry = reopened
+            .store
+            .get_doc(&doc_id)
+            .expect("doc exists after reopen");
+        let texts: Vec<String> = entry
+            .snapshot
+            .root
+            .as_ref()
+            .into_iter()
+            .flat_map(|r| r.children.iter())
+            .filter(|n| n.is_page_visible_note())
+            .flat_map(|n| n.walk())
+            .filter_map(|node| match &node.content {
+                BlockContent::Paragraph { text, .. } => Some(text.plain.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Survives cold reopen"),
+            "unexpected reopened texts: {texts:?}"
+        );
     }
 }

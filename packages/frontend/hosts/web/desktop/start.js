@@ -150,6 +150,8 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     changed(workspaceId);
   };
 
+  /** @type {Map<string, Promise<ReturnType<typeof createIdbWorkspaceStorage>>>} */
+  const opening = new Map();
   /**
    * Starts one transaction per workspace with its queued media and document
    * changes. With `retry`, it also writes the changes that a workspace keeps
@@ -170,18 +172,43 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
       ];
       pendingBlobs.delete(id);
       queued.delete(id);
-      const storage = storages.get(id);
-      if (!storage) {
-        writeFailed(new Error(`Unknown desktop workspace ${id}`));
-        continue;
-      }
-      let write;
-      try {
-        const sent = ops.length ? storage.writeDocOpsNow(ops) : null;
-        const replay = retry ? storage.retryPausedWrites() : null;
+      const openAndWrite = (target) => {
+        const sent = ops.length ? target.writeDocOpsNow(ops) : null;
+        const replay = retry ? target.retryPausedWrites() : null;
         // A paused workspace keeps `sent` for the replay and rejects it at once.
         if (replay && sent) void sent.catch(() => {});
-        write = replay ?? sent;
+        return replay ?? sent;
+      };
+      const storage = storages.get(id);
+      let write;
+      try {
+        if (!storage) {
+          let pendingOpen = opening.get(id);
+          if (!pendingOpen) {
+            const opened = createIdbWorkspaceStorage({
+              flavour: 'local',
+              type: 'workspace',
+              id,
+              indexedDB,
+              onDocWriteFailure: () => markSeeded(),
+            });
+            pendingOpen = opened.open().then(
+              () => {
+                storages.set(id, opened);
+                opening.delete(id);
+                return opened;
+              },
+              (error) => {
+                opening.delete(id);
+                throw error;
+              }
+            );
+            opening.set(id, pendingOpen);
+          }
+          write = pendingOpen.then((opened) => openAndWrite(opened));
+        } else {
+          write = openAndWrite(storage);
+        }
       } catch (error) {
         write = Promise.reject(error);
       }

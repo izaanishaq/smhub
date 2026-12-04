@@ -47,7 +47,10 @@ pub(super) fn slider(
     let drag_shell = shell.downgrade();
     let keyboard_shell = shell.downgrade();
     let mut thumb = div()
-        .snapshot("desktop.settings.font.size.thumb", Some(SLIDER_ID))
+        .snapshot(
+            ui::snap_id!("desktop.settings.font.size.thumb"),
+            Some(SLIDER_ID),
+        )
         .absolute()
         .left(ui::relative(fraction))
         .top(px((HIT_HEIGHT - THUMB) / 2.0))

@@ -171,6 +171,32 @@ fn render_readonly_sqlite_badge(
         .child("Read-only")
 }
 
+fn render_template_badge(
+    ControlId { element, snapshot }: ControlId,
+    theme: ui_tokens::ThemeMode,
+) -> impl IntoElement {
+    let tokens = crate::theme_tokens_for(theme);
+    let bg = crate::theme_color(
+        tokens,
+        "--affine-v2-button-templateLabelBackground",
+        tokens.background_secondary,
+    );
+    let fg = crate::theme_color(tokens, "--affine-v2-button-primary", tokens.text_primary);
+    div()
+        .id(element)
+        .snapshot(snapshot, Some("desktop.workbench.topbar"))
+        .flex_shrink(0.0)
+        .rounded(px(4.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .bg(bg)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(px(20.0))
+        .text_color(fg)
+        .child("Template")
+}
+
 pub(super) fn sidebar_switch(
     id: &'static str,
     palette: DesktopPalette,
@@ -437,6 +463,8 @@ pub(super) fn render_detail_header(
         tab: pane.active_tab().id,
         doc: entry.meta.id.clone(),
     };
+    let is_template = shell.state.store.doc_is_template(&entry.meta.id);
+    let show_journal_template = journal && is_template && width > 400.0;
     let writable = !readonly && !entry.meta.trashed && entry.is_hydrated();
     let ControlId { element, snapshot } = id("mode_switch");
     let mut modes = div()
@@ -512,6 +540,12 @@ pub(super) fn render_detail_header(
             };
         }
         header = header.child(title);
+        if is_template {
+            header = header.child(render_template_badge(
+                id("template_badge"),
+                shell.state.theme,
+            ));
+        }
     }
     header = header.children(readonly.then(readonly_badge));
     if journal {
@@ -522,9 +556,19 @@ pub(super) fn render_detail_header(
         } else {
             0.0
         };
+        let template_width = if show_journal_template {
+            72.0 + gap
+        } else {
+            0.0
+        };
         let share_width = if hide_share { 0.0 } else { share_width + gap };
-        let calendar_width =
-            width - 2.0 * inset - icons_width - mode_width - badge_width - share_width;
+        let calendar_width = width
+            - 2.0 * inset
+            - icons_width
+            - mode_width
+            - badge_width
+            - template_width
+            - share_width;
         header = header.child(div().min_w_0().flex_1().flex().items_center().child(
             DesktopShellView::journal_week_picker(
                 index,
@@ -535,6 +579,12 @@ pub(super) fn render_detail_header(
                 cx,
             ),
         ));
+        if show_journal_template {
+            header = header.child(render_template_badge(
+                id("template_badge"),
+                shell.state.theme,
+            ));
+        }
     }
     if show_doc_actions {
         let favorite = entry.meta.is_favorite;
@@ -858,6 +908,89 @@ mod tests {
                     })
                     .expect("read topbar frame");
             });
+        }
+    }
+
+    #[test]
+    fn template_badge_appears_when_doc_is_marked_template() {
+        let mut plain = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        plain.navigate_active_pane(DesktopRoute::Doc("doc-arch".into()));
+        let without_badge = render_header(plain, 640);
+        assert!(
+            !without_badge
+                .elements
+                .contains_key("desktop.topbar.template_badge")
+        );
+
+        let mut marked = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        assert!(marked.store.set_doc_is_template("doc-arch", true));
+        marked.navigate_active_pane(DesktopRoute::Doc("doc-arch".into()));
+        let with_badge = render_header(marked, 640);
+        assert!(
+            with_badge
+                .elements
+                .contains_key("desktop.topbar.template_badge")
+        );
+
+        let mut journal = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        assert!(journal.store.set_doc_is_template("doc-journal-today", true));
+        journal.navigate_active_pane(DesktopRoute::Doc("doc-journal-today".into()));
+        let narrow_journal = render_header(journal, 380);
+        assert!(
+            !narrow_journal
+                .elements
+                .contains_key("desktop.topbar.template_badge")
+        );
+
+        if let Some(dir) =
+            std::env::var_os("AFFINE_SETTINGS_EVIDENCE").map(std::path::PathBuf::from)
+        {
+            std::fs::create_dir_all(&dir).expect("evidence folder");
+            for (name, theme) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+                let platform = HeadlessPlatform::new(1280, 800, 1.0);
+                let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+                let shell = app.update(|cx| {
+                    register_desktop_fonts(cx).expect("desktop fonts");
+                    cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.0), px(0.0)),
+                                size(px(1280.0), px(800.0)),
+                            ))),
+                            ..WindowOptions::default()
+                        },
+                        |_, cx| {
+                            cx.new(|cx| {
+                                let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+                                state.store.set_doc_is_template("doc-arch", true);
+                                state.navigate_active_pane(DesktopRoute::Doc("doc-arch".into()));
+                                DesktopShellView::new(state, cx)
+                            })
+                        },
+                    )
+                    .expect("desktop window")
+                });
+                let window = platform.windows().pop().expect("headless window");
+                window.request_frame();
+                platform.run_until_parked();
+                app.update(|cx| {
+                    shell
+                        .update(cx, |_, window, _| {
+                            assert!(
+                                window
+                                    .frame_snapshot()
+                                    .elements
+                                    .contains_key("desktop.topbar.template_badge")
+                            );
+                            window
+                                .render_to_image()
+                                .expect("offscreen topbar render")
+                                .save(dir.join(format!("topbar-template-{name}.png")))
+                                .expect("save topbar png");
+                        })
+                        .expect("capture topbar");
+                });
+            }
         }
     }
 }

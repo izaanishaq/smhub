@@ -31,6 +31,10 @@ impl ScrollRegion {
             .read(app)
             .clone()
     }
+
+    pub(super) fn reset(&self) {
+        self.axis.set(ScrollAxis::default());
+    }
 }
 
 pub(super) fn scroll_area(id: &'static str, region: &ScrollRegion, body: Div) -> Stateful<Div> {
@@ -199,8 +203,8 @@ impl FocusStops {
     }
 }
 
-pub(super) fn focus_stop(
-    id: &'static str,
+pub(super) fn focus_stop_named(
+    id: ElementId,
     stops: &mut FocusStops,
     window: &mut Window,
     app: &mut App,
@@ -224,10 +228,39 @@ pub(super) fn focus_stop(
     stop
 }
 
+pub(super) fn focus_stop(
+    id: &'static str,
+    stops: &mut FocusStops,
+    window: &mut Window,
+    app: &mut App,
+) -> FocusStop {
+    focus_stop_named(
+        ElementId::Name(SharedString::new_static(id)),
+        stops,
+        window,
+        app,
+    )
+}
+
+pub(super) fn push_focus_stop(
+    handle: FocusHandle,
+    bounds: Rc<Cell<ui::Bounds<ui::Pixels>>>,
+    stops: &mut FocusStops,
+) -> FocusStop {
+    let stop = FocusStop {
+        handle,
+        bounds,
+        scroll: stops.scroll.clone(),
+    };
+    stops.stops.push(stop.clone());
+    stop
+}
+
 pub(super) fn navigation(
     page: Page,
     selection: &Entity<Page>,
     (palette, mode): (DesktopPalette, ui_tokens::ThemeMode),
+    t: &super::i18n::SettingsStrings,
     nav_scroll: Option<&ScrollRegion>,
     stops: &mut FocusStops,
     window: &mut Window,
@@ -244,6 +277,7 @@ pub(super) fn navigation(
         let selection_key = selection.clone();
         let accent = palette.accent;
         let button = button(tab.id())
+            .snapshot_text(tab.nav_label(t))
             .relative()
             .track_focus(&stop.handle)
             .snapshot_focused(stop.handle.is_focused(window))
@@ -299,14 +333,14 @@ pub(super) fn navigation(
                     .text_color(icon_color),
             )
         })
-        .child(tab.labels().0)
+        .child(tab.nav_label(t))
     };
     let title = div()
         .px(px(8.0))
         .text_size(px(18.0))
         .line_height(px(26.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .child("Settings");
+        .child(t.settings);
     let nav = div()
         .flex()
         .flex_col()
@@ -330,8 +364,8 @@ pub(super) fn navigation(
                 )
                 .children(tabs.iter().copied().map(&mut item))
         };
-        let general = group("General", &Page::GENERAL);
-        let workspace = group("Workspace", &Page::WORKSPACE);
+        let general = group(t.general_group, &Page::GENERAL);
+        let workspace = group(t.workspace_group, &Page::WORKSPACE);
         let about = item(Page::About);
         let body = nav
             .min_h(ui::relative(1.0))
@@ -554,39 +588,6 @@ pub(super) fn control_section(
         [control_row(label, description, control, stacked, palette)],
         palette,
     )
-}
-
-pub(super) fn readonly_select(
-    id: &'static str,
-    value: &'static str,
-    palette: DesktopPalette,
-) -> Div {
-    let mut capsule = div().w(px(250.0));
-    capsule.style().max_size.width = Some(ui::relative(1.0).into());
-    capsule
-        .snapshot(id, Some(MODAL_ID))
-        .flex()
-        .flex_shrink(0.0)
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .h(px(32.0))
-        .px(px(12.0))
-        .rounded(px(8.0))
-        .bg(palette.bg_elevated)
-        .border_1()
-        .border_color(palette.border)
-        .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette.text_primary)
-        .child(div().min_w_0().child(value))
-        .child(
-            svg()
-                .data(ui_tokens::icons::ARROW_DOWN_SMALL.svg.as_bytes())
-                .size(px(16.0))
-                .flex_shrink(0.0)
-                .text_color(palette.text_secondary),
-        )
 }
 
 type ActivateHandler = Rc<dyn Fn(&mut App)>;

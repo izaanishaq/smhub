@@ -3,13 +3,29 @@
 use affine_client::{ClientResult, WorkspaceSession};
 use affine_store::{
     directory::DocMode,
-    workspace_db::{DocCustomPropertyInfoRow, WorkspaceDb, WorkspaceDbTableName},
+    workspace_db::{
+        DocCustomPropertyInfoRow, PendingDocUpdate, SettingsRow, UserdataTableName, WorkspaceDb,
+        WorkspaceDbTableName,
+    },
 };
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as JsonValue, json};
 
 use super::{DesktopDocMeta, DesktopDocStore, PageWidth};
 
 const DOC_PROPERTIES: WorkspaceDbTableName = WorkspaceDbTableName::DocProperties;
+const TEMPLATE_DOC_SETTING_KEY: &str = "templateDoc";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateDocSettings {
+    #[serde(default)]
+    pub enable_page_template: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_template_id: Option<String>,
+}
 
 impl DesktopDocStore {
     pub(crate) fn custom_property_rows(
@@ -69,6 +85,314 @@ impl DesktopDocStore {
             |session, now| session.edit_custom_property(id, name, show, delete, now),
             |db| WorkspaceSession::edit_custom_property_in(db, id, name, show, delete),
         )
+    }
+
+    pub fn workspace_custom_properties(&mut self) -> Vec<DocCustomPropertyInfoRow> {
+        let now = self.writer_now();
+        let rows = match self.with_session(now, |session| {
+            let directory = session.directory().lock_directory();
+            Ok(WorkspaceSession::custom_property_definitions(
+                directory.db(),
+            ))
+        }) {
+            Some(result) => result.unwrap_or_default(),
+            None => WorkspaceSession::custom_property_definitions(self.directory.db()),
+        };
+        rows.into_iter()
+            .filter(|row| row.is_deleted != Some(true))
+            .collect()
+    }
+
+    pub fn workspace_property_doc_count(&mut self, id: &str) -> usize {
+        let field = format!("custom:{id}");
+        let doc_ids: Vec<String> = self
+            .docs
+            .values()
+            .filter(|entry| !entry.meta.trashed)
+            .map(|entry| entry.meta.id.clone())
+            .collect();
+        let count_in = |db: &WorkspaceDb| {
+            let Some(table) = db.db_table(DOC_PROPERTIES) else {
+                return 0;
+            };
+            doc_ids
+                .iter()
+                .filter(|doc_id| {
+                    table
+                        .get_raw_row(doc_id)
+                        .and_then(|row| row.get(&field).cloned())
+                        .is_some_and(|val| match val {
+                            JsonValue::Bool(flag) => flag,
+                            JsonValue::String(text) => !text.is_empty(),
+                            JsonValue::Null => false,
+                            _ => true,
+                        })
+                })
+                .count()
+        };
+        let now = self.writer_now();
+        match self.with_session(now, |session| {
+            Ok(count_in(session.directory().lock_directory().db()))
+        }) {
+            Some(Ok(count)) => count,
+            _ => count_in(self.directory.db()),
+        }
+    }
+
+    pub fn create_workspace_custom_property(&mut self, name: &str, kind: &str) -> Option<String> {
+        if self.is_readonly_sqlite() {
+            return None;
+        }
+        let now = self.writer_now();
+        let (id, table_sync) = match self.with_session(now, |session| {
+            let id = session.create_custom_property(name, kind, now)?;
+            let sync = session
+                .directory()
+                .lock_directory()
+                .db()
+                .db_table(WorkspaceDbTableName::DocCustomPropertyInfo)
+                .and_then(|t| t.encode_update_v1().ok());
+            Ok((id, sync))
+        }) {
+            Some(Ok((id, sync))) => (id, sync),
+            Some(Err(_)) => return None,
+            None => {
+                let id = WorkspaceSession::create_custom_property_in(
+                    self.directory.db_mut(),
+                    name,
+                    kind,
+                )
+                .ok()
+                .flatten()
+                .map(|(id, _)| id);
+                (id, None)
+            }
+        };
+        if let Some(bytes) = table_sync {
+            let _ = self
+                .directory
+                .db_mut()
+                .load_db_table(WorkspaceDbTableName::DocCustomPropertyInfo, &bytes);
+        }
+        if id.is_some() {
+            self.touch_meta();
+        }
+        id
+    }
+
+    pub fn edit_workspace_custom_property(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+        show: Option<&str>,
+        delete: bool,
+    ) -> bool {
+        if self.is_readonly_sqlite() {
+            return false;
+        }
+        let now = self.writer_now();
+        let (changed, table_sync) = match self.with_session(now, |session| {
+            let changed = session.edit_custom_property(id, name, show, delete, now)?;
+            let sync = session
+                .directory()
+                .lock_directory()
+                .db()
+                .db_table(WorkspaceDbTableName::DocCustomPropertyInfo)
+                .and_then(|t| t.encode_update_v1().ok());
+            Ok((changed, sync))
+        }) {
+            Some(Ok((changed, sync))) => (changed, sync),
+            Some(Err(_)) => return false,
+            None => (
+                WorkspaceSession::edit_custom_property_in(
+                    self.directory.db_mut(),
+                    id,
+                    name,
+                    show,
+                    delete,
+                )
+                .ok()
+                .flatten()
+                .is_some(),
+                None,
+            ),
+        };
+        if let Some(bytes) = table_sync {
+            let _ = self
+                .directory
+                .db_mut()
+                .load_db_table(WorkspaceDbTableName::DocCustomPropertyInfo, &bytes);
+        }
+        if changed {
+            self.touch_meta();
+        }
+        changed
+    }
+
+    pub fn doc_is_template(&self, doc_id: &str) -> bool {
+        self.directory
+            .db()
+            .db_table(DOC_PROPERTIES)
+            .and_then(|table| table.get_raw_row(doc_id))
+            .and_then(|row| row.get("isTemplate").and_then(JsonValue::as_bool))
+            == Some(true)
+    }
+
+    pub fn set_doc_is_template(&mut self, doc_id: &str, is_template: bool) -> bool {
+        let Some(entry) = self.get_doc(doc_id) else {
+            return false;
+        };
+        if self.is_readonly_sqlite() || entry.meta.trashed {
+            return false;
+        }
+        if self.doc_is_template(doc_id) == is_template {
+            return false;
+        }
+        let default_mode = entry.meta.default_mode;
+        let now = self.writer_now();
+        let session_sync = self.with_session(now, |session| {
+            let diff = {
+                let mut dir = session.directory().lock_directory();
+                patch_local_property(
+                    dir.db_mut(),
+                    doc_id,
+                    "isTemplate",
+                    json!(is_template),
+                    default_mode,
+                )?
+            };
+            if let Some(bytes) = diff {
+                let doc_id = DOC_PROPERTIES.local_doc_id();
+                let _ = session.queue_doc_update(&doc_id, bytes.clone(), now);
+                session.enqueue_pending_persist_updates(vec![PendingDocUpdate {
+                    doc_id,
+                    update: bytes,
+                }]);
+            }
+            Ok(session
+                .directory()
+                .lock_directory()
+                .db()
+                .db_table(DOC_PROPERTIES)
+                .and_then(|t| t.encode_update_v1().ok()))
+        });
+        match session_sync {
+            Some(Ok(Some(bytes))) => {
+                let _ = self
+                    .directory
+                    .db_mut()
+                    .load_db_table(DOC_PROPERTIES, &bytes);
+            }
+            Some(Ok(None)) => {}
+            Some(Err(_)) => return false,
+            None => {
+                if patch_local_property(
+                    self.directory.db_mut(),
+                    doc_id,
+                    "isTemplate",
+                    json!(is_template),
+                    default_mode,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        self.touch_meta();
+        true
+    }
+
+    pub fn template_docs(&self) -> Vec<&DesktopDocMeta> {
+        let mut docs: Vec<_> = self
+            .docs
+            .values()
+            .filter(|entry| !entry.meta.trashed && self.doc_is_template(&entry.meta.id))
+            .map(|entry| &entry.meta)
+            .collect();
+        docs.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        docs
+    }
+
+    pub fn template_settings(&self) -> TemplateDocSettings {
+        self.directory
+            .db()
+            .userdata_table(UserdataTableName::Settings)
+            .and_then(|table| {
+                table
+                    .get_row::<SettingsRow>(TEMPLATE_DOC_SETTING_KEY)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|row| serde_json::from_value::<TemplateDocSettings>(row.value).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_template_settings(&mut self, settings: TemplateDocSettings) -> bool {
+        if self.is_readonly_sqlite() {
+            return false;
+        }
+        if self.template_settings() == settings {
+            return false;
+        }
+        let Ok(value) = serde_json::to_value(&settings) else {
+            return false;
+        };
+        let row = SettingsRow {
+            key: TEMPLATE_DOC_SETTING_KEY.to_owned(),
+            value,
+        };
+        let now = self.writer_now();
+        let session_sync = self.with_session(now, |session| {
+            let (doc_id, diff, full) = {
+                let mut dir = session.directory().lock_directory();
+                let db = dir.db_mut();
+                let doc_id = UserdataTableName::Settings.local_doc_id(db.user_id());
+                let diff = db
+                    .upsert_userdata_row(UserdataTableName::Settings, &row)
+                    .map_err(|err| affine_client::ClientError::Store(err.to_string()))?;
+                let _ = db.drain_pending_updates();
+                let full = db
+                    .userdata_table(UserdataTableName::Settings)
+                    .and_then(|t| t.encode_update_v1().ok());
+                (doc_id, diff, full)
+            };
+            if !diff.is_empty() && diff != [0, 0] {
+                let _ = session.queue_doc_update(&doc_id, diff.clone(), now);
+                session.enqueue_pending_persist_updates(vec![PendingDocUpdate {
+                    doc_id,
+                    update: diff,
+                }]);
+            }
+            Ok(full)
+        });
+        match session_sync {
+            Some(Ok(Some(bytes))) => {
+                let _ = self
+                    .directory
+                    .db_mut()
+                    .load_userdata_table(UserdataTableName::Settings, &bytes);
+            }
+            Some(Ok(None)) => {}
+            Some(Err(_)) => return false,
+            None => {
+                if self
+                    .directory
+                    .db_mut()
+                    .upsert_userdata_row(UserdataTableName::Settings, &row)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        self.touch_meta();
+        true
     }
 
     pub fn set_custom_property_value(&mut self, doc_id: &str, id: &str, value: &str) -> bool {
@@ -155,8 +479,14 @@ impl DesktopDocStore {
             if result.is_err() {
                 return false;
             }
-        } else if patch_local_property(self.directory.db_mut(), doc_id, field, value, default_mode)
-            .is_err()
+        } else if patch_local_property(
+            self.directory.db_mut(),
+            doc_id,
+            field,
+            json!(value),
+            default_mode,
+        )
+        .is_err()
         {
             return false;
         }
@@ -173,19 +503,19 @@ fn patch_local_property(
     db: &mut WorkspaceDb,
     doc_id: &str,
     field: &str,
-    value: &str,
+    value: JsonValue,
     default_mode: DocMode,
-) -> ClientResult<()> {
-    let fields = [(field, Some(json!(value)))];
-    if db
-        .patch_db_row_fields(DOC_PROPERTIES, doc_id, &fields)?
-        .is_none()
-    {
-        let mut row = json!({"id": doc_id, "primaryMode": default_mode.as_str()});
-        row[field] = json!(value);
-        db.upsert_db_row(DOC_PROPERTIES, &row)?;
+) -> ClientResult<Option<Vec<u8>>> {
+    let fields = [(field, Some(value.clone()))];
+    if let Some(diff) = db.patch_db_row_fields(DOC_PROPERTIES, doc_id, &fields)? {
+        return Ok(Some(diff));
     }
-    Ok(())
+    if db.has_db_row_entry(DOC_PROPERTIES, doc_id)? {
+        return Ok(None);
+    }
+    let mut row = json!({"id": doc_id, "primaryMode": default_mode.as_str()});
+    row[field] = value;
+    Ok(Some(db.upsert_db_row(DOC_PROPERTIES, &row)?))
 }
 
 #[cfg(test)]
@@ -337,5 +667,210 @@ mod tests {
         platform.run_until_parked();
         let (mut reopened, _) = open();
         verify(&mut reopened.store, &ids);
+    }
+
+    #[test]
+    fn template_flags_workspace_property_management_and_backup_export_work_end_to_end() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        assert!(!store.doc_is_template("doc-arch"));
+        assert!(store.set_doc_is_template("doc-arch", true));
+        assert!(store.doc_is_template("doc-arch"));
+        let templates = store.template_docs();
+        assert!(templates.iter().any(|doc| doc.id == "doc-arch"));
+
+        let next_settings = TemplateDocSettings {
+            enable_page_template: true,
+            page_template_id: Some("doc-arch".into()),
+            journal_template_id: Some("doc-arch".into()),
+        };
+        assert!(store.set_template_settings(next_settings.clone()));
+        assert_eq!(store.template_settings(), next_settings);
+
+        let prop_id = store
+            .create_workspace_custom_property("Review Status", "text")
+            .expect("create custom property");
+        assert!(store.set_custom_property_value("doc-sync", &prop_id, "Approved"));
+        assert_eq!(store.workspace_property_doc_count(&prop_id), 1);
+        assert!(store.edit_workspace_custom_property(
+            &prop_id,
+            Some("Audit State"),
+            Some("hide-when-empty"),
+            false,
+        ));
+        let listed = store.workspace_custom_properties();
+        let entry = listed.iter().find(|row| row.id == prop_id).expect("listed");
+        assert_eq!(entry.name.as_deref(), Some("Audit State"));
+        assert_eq!(entry.show.as_deref(), Some("hide-when-empty"));
+        assert!(store.edit_workspace_custom_property(&prop_id, None, None, true));
+        assert!(
+            store
+                .workspace_custom_properties()
+                .iter()
+                .all(|row| row.id != prop_id)
+        );
+
+        let (space_id, _ws_name, updates) = store.export_workspace_updates().expect("updates");
+        let update_ids: std::collections::BTreeSet<String> =
+            updates.iter().map(|(id, _)| id.clone()).collect();
+        assert!(update_ids.contains(&space_id));
+        assert!(update_ids.contains("db$docCustomPropertyInfo"));
+        assert!(update_ids.contains("db$docProperties"));
+        for doc_id in store.docs.keys() {
+            assert!(update_ids.contains(doc_id), "missing doc {doc_id}");
+        }
+
+        let backup = store
+            .export_workspace_backup(10_000)
+            .expect("sqlite backup");
+        assert!(backup.filename.ends_with(".affine"));
+        assert!(!backup.bytes.is_empty());
+        let nonce = blocksuite_playground_doc::try_random_client_id().expect("nonce");
+        let path = std::env::temp_dir().join(format!("affine-verify-{nonce:x}.affine"));
+        std::fs::write(&path, &backup.bytes).expect("write sqlite backup");
+        let (reopened, _) =
+            crate::sqlite_loader::open_sqlite_workspace(path.clone()).expect("open sqlite backup");
+        assert_eq!(reopened.active_workspace().id, space_id);
+        assert!(reopened.doc_is_template("doc-arch"));
+        let settings_doc_id =
+            UserdataTableName::Settings.local_doc_id(store.directory.db().user_id());
+        assert!(update_ids.contains(&settings_doc_id));
+        let settings_bytes = reopened
+            .sqlite_backing
+            .as_ref()
+            .expect("sqlite backing")
+            .load_doc_update(&settings_doc_id)
+            .expect("load settings doc")
+            .expect("settings snapshot bytes");
+        let mut check_db = WorkspaceDb::new(space_id, store.directory.db().user_id(), 99);
+        check_db
+            .load_userdata_table(UserdataTableName::Settings, &settings_bytes)
+            .expect("decode userdata settings table");
+        let saved_row = check_db
+            .userdata_table(UserdataTableName::Settings)
+            .expect("settings table")
+            .get_row::<SettingsRow>(TEMPLATE_DOC_SETTING_KEY)
+            .expect("read settings row")
+            .expect("template settings row");
+        let saved_settings: TemplateDocSettings =
+            serde_json::from_value(saved_row.value).expect("decode template settings");
+        assert_eq!(saved_settings, next_settings);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn sqlite_backup_preserves_blobs_settings_and_queues_crdt_sync() {
+        const NOW: i64 = 1_764_350_000;
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let space_id = store.active_workspace().id.clone();
+        let user_id = store.directory.db().user_id().to_owned();
+        let root_bytes = store
+            .directory
+            .db()
+            .root()
+            .encode_update_v1()
+            .expect("encode root");
+        let cid = blocksuite_playground_doc::try_random_client_id().expect("client id");
+        let db = WorkspaceDb::from_root_update_v1(&space_id, &user_id, cid, &root_bytes, &[])
+            .expect("workspace db");
+        let session = affine_client::WorkspaceSession::from_workspace_db(
+            db,
+            cid,
+            affine_client::HostKind::Native,
+            "https://app.affine.pro",
+            "https://app.affine.pro",
+            NOW,
+        )
+        .expect("connected sync session");
+        store.bind_writer(crate::doc_store::SessionWriter::new(
+            space_id,
+            std::sync::Arc::new(std::sync::Mutex::new(session)),
+            Default::default(),
+            NOW,
+        ));
+
+        assert!(store.set_doc_is_template("doc-arch", true));
+        let next_settings = TemplateDocSettings {
+            enable_page_template: true,
+            page_template_id: Some("doc-arch".into()),
+            journal_template_id: Some("doc-arch".into()),
+        };
+        assert!(store.set_template_settings(next_settings.clone()));
+        store
+            .with_session(NOW, |session| {
+                let props_doc = DOC_PROPERTIES.local_doc_id();
+                let settings_doc = UserdataTableName::Settings.local_doc_id(&user_id);
+                assert!(
+                    session.doc_sync().has_pending_push(&props_doc),
+                    "set_doc_is_template must enqueue CRDT sync update"
+                );
+                assert!(
+                    session.doc_sync().has_pending_push(&settings_doc),
+                    "set_template_settings must enqueue CRDT sync update"
+                );
+                Ok(())
+            })
+            .expect("with_session")
+            .expect("sync assertions");
+
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let next_settings = TemplateDocSettings {
+            enable_page_template: true,
+            page_template_id: Some("doc-arch".into()),
+            journal_template_id: Some("doc-arch".into()),
+        };
+        assert!(store.set_doc_is_template("doc-arch", true));
+        assert!(store.set_template_settings(next_settings.clone()));
+
+        let image_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 1, 2, 3, 4];
+        let attach_bytes = b"attachment-payload-v1".to_vec();
+        let blobs = std::collections::BTreeMap::from([
+            ("blob-image-1".to_owned(), image_bytes.clone()),
+            ("blob-file-2".to_owned(), attach_bytes.clone()),
+        ]);
+        let backup1 = store
+            .export_workspace_backup_with_blobs(&blobs, 10_000)
+            .expect("first export with blobs");
+
+        let nonce = blocksuite_playground_doc::try_random_client_id().expect("nonce");
+        let path1 = std::env::temp_dir().join(format!("affine-rt1-{nonce:x}.affine"));
+        let path2 = std::env::temp_dir().join(format!("affine-rt2-{nonce:x}.affine"));
+        std::fs::write(&path1, &backup1.bytes).expect("write backup 1");
+
+        let (mut reopened1, _) =
+            crate::sqlite_loader::open_sqlite_workspace(path1.clone()).expect("open 1");
+        assert_eq!(reopened1.template_settings(), next_settings);
+        let loaded_blobs1: std::collections::BTreeMap<String, Vec<u8>> = reopened1
+            .sqlite_backing
+            .as_ref()
+            .expect("backing 1")
+            .load_all_blobs()
+            .expect("load blobs 1")
+            .into_iter()
+            .map(|(k, _, data)| (k, data))
+            .collect();
+        assert_eq!(loaded_blobs1.get("blob-image-1"), Some(&image_bytes));
+        assert_eq!(loaded_blobs1.get("blob-file-2"), Some(&attach_bytes));
+
+        let backup2 = reopened1
+            .export_workspace_backup(20_000)
+            .expect("second export from sqlite");
+        std::fs::write(&path2, &backup2.bytes).expect("write backup 2");
+        let (reopened2, _) =
+            crate::sqlite_loader::open_sqlite_workspace(path2.clone()).expect("open 2");
+        assert_eq!(reopened2.template_settings(), next_settings);
+        let loaded_blobs2: std::collections::BTreeMap<String, Vec<u8>> = reopened2
+            .sqlite_backing
+            .as_ref()
+            .expect("backing 2")
+            .load_all_blobs()
+            .expect("load blobs 2")
+            .into_iter()
+            .map(|(k, _, data)| (k, data))
+            .collect();
+        assert_eq!(loaded_blobs2.get("blob-image-1"), Some(&image_bytes));
+        assert_eq!(loaded_blobs2.get("blob-file-2"), Some(&attach_bytes));
+
+        let _ = std::fs::remove_file(path1);
+        let _ = std::fs::remove_file(path2);
     }
 }

@@ -9,16 +9,17 @@ use std::rc::Rc;
 use affine_client::{ClientError, EditorDocMode, LinkGraph};
 use affine_store::{
     directory::{CreateDocId, CreateDocRequest, DocId, DocMode},
-    workspace_db::derive_page_id_for_op,
+    workspace_db::{PendingDocUpdate, derive_page_id_for_op},
 };
 use blocksuite_playground_doc::{
-    read::{BlockContent, BlockNode},
     refs::{DocRefEdge, OutboundRefKind, extract_outbound_doc_refs},
     schema::{BlockSpec, ParagraphType},
     session::PageDocSession,
     try_random_client_id,
 };
 
+use super::template::clone_template_body;
+pub(super) use super::template::{read_root_workspace_name, write_root_workspace_name};
 use super::{
     DesktopDocMeta, DesktopDocStore, DocHydrationState, LiveDocEntry, OutlineHeading,
     build_basic_doc_session, populate_note_and_surface_ids,
@@ -115,6 +116,22 @@ impl DesktopDocStore {
         {
             return id.clone();
         }
+        let template_id = if intent_id.is_none() {
+            let tpl_settings = self.template_settings();
+            let candidate = if journal_date.is_some() {
+                tpl_settings.journal_template_id
+            } else if tpl_settings.enable_page_template {
+                tpl_settings.page_template_id
+            } else {
+                None
+            };
+            candidate.filter(|tpl_id| self.docs.get(tpl_id).is_some_and(|e| !e.meta.trashed))
+        } else {
+            None
+        };
+        if let Some(ref tpl_id) = template_id {
+            let _ = self.ensure_doc_hydrated(tpl_id);
+        }
         let Ok(client_id) = try_random_client_id() else {
             return String::new();
         };
@@ -149,7 +166,7 @@ impl DesktopDocStore {
                 .ok_or_else(|| ClientError::DocNotFound(id.clone()))?;
             Ok((id, Some(bytes)))
         });
-        let (id, session, note_id, surface_id) = match created {
+        let (id, mut session, note_id, surface_id) = match created {
             Some(Ok((id, None))) => return id,
             Some(Ok((id, Some(bytes)))) => {
                 let Ok(mut session) = PageDocSession::new(&id, client_id) else {
@@ -174,6 +191,14 @@ impl DesktopDocStore {
                 };
                 (id, session, note_id, surface_id)
             }
+        };
+        let (template_delta, cloned_summary) = if let Some(ref tpl_id) = template_id
+            && let Some(tpl_entry) = self.docs.get(tpl_id)
+        {
+            clone_template_body(tpl_entry, &mut session, &mut self.next_seq, now_ms as u64)
+                .map_or((None, None), |(diff, summary)| (Some(diff), summary))
+        } else {
+            (None, None)
         };
         let Ok(typed_id) = DocId::new(id.clone()) else {
             return String::new();
@@ -203,7 +228,7 @@ impl DesktopDocStore {
             meta: DesktopDocMeta {
                 id: id.clone(),
                 title,
-                summary: NEW_DOC_SUMMARY.into(),
+                summary: cloned_summary.unwrap_or_else(|| NEW_DOC_SUMMARY.into()),
                 default_mode: mode,
                 page_width: None,
                 tags,
@@ -223,6 +248,10 @@ impl DesktopDocStore {
         let snap = entry.snapshot.clone();
         populate_note_and_surface_ids(&mut entry, &snap);
         self.docs.insert(id.clone(), entry);
+        if let Some(delta) = template_delta {
+            self.enqueue_doc_update(&id, delta);
+            let _ = self.with_session(now_ms, |_| Ok(()));
+        }
         self.index_doc_links(&id);
         self.touch_meta();
         id
@@ -572,6 +601,7 @@ impl DesktopDocStore {
     /// Index every document link and resolve the folder forest after a bulk load.
     pub(crate) fn reindex_all(&mut self) {
         self.load_navigation();
+        self.sync_active_workspace_name_from_root();
         self.link_graph = LinkGraph::default();
         for entry in self.docs.values() {
             if entry.meta.trashed {
@@ -582,6 +612,75 @@ impl DesktopDocStore {
             self.derived.count_link_update();
         }
         self.folders_changed();
+    }
+
+    pub(crate) fn sync_active_workspace_name_from_root(&mut self) {
+        if let Some(name) = read_root_workspace_name(self.directory.db().root()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                self.workspaces[self.active_workspace_idx].name = trimmed.to_owned();
+            }
+        }
+    }
+
+    /// Rename the active workspace and write `meta.name` into `WorkspaceRootDoc`.
+    pub fn rename_workspace(&mut self, new_name: &str) -> bool {
+        if self.is_readonly_sqlite() {
+            return false;
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let root_name = read_root_workspace_name(self.directory.db().root());
+        if self.workspaces[self.active_workspace_idx].name == trimmed
+            && root_name.as_deref() == Some(trimmed)
+        {
+            return false;
+        }
+        let space_id = self.active_workspace().id.clone();
+        let now = self.writer_now();
+        let session_diff = self.with_session(now, |session| {
+            let diff = {
+                let mut dir = session.directory().lock_directory();
+                let diff = write_root_workspace_name(dir.db().root(), trimmed);
+                if let Some(bytes) = &diff {
+                    dir.db_mut()
+                        .apply_remote_root_update(bytes)
+                        .map_err(|err| ClientError::Store(err.to_string()))?;
+                }
+                diff
+            };
+            if let Some(bytes) = &diff {
+                session.queue_doc_update(&space_id, bytes.clone(), now)?;
+                session.enqueue_pending_persist_updates(vec![PendingDocUpdate {
+                    doc_id: space_id.clone(),
+                    update: bytes.clone(),
+                }]);
+            }
+            Ok(diff)
+        });
+        match session_diff {
+            Some(Ok(Some(bytes))) => {
+                let _ = self.directory.db_mut().apply_remote_root_update(&bytes);
+            }
+            Some(Ok(None)) => {}
+            Some(Err(_)) => return false,
+            None => {
+                if let Some(bytes) = write_root_workspace_name(self.directory.db().root(), trimmed)
+                    && self
+                        .directory
+                        .db_mut()
+                        .apply_remote_root_update(&bytes)
+                        .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        self.workspaces[self.active_workspace_idx].name = trimmed.to_owned();
+        self.touch_meta();
+        true
     }
 
     pub(crate) fn register_seeded(
@@ -626,8 +725,11 @@ impl DesktopDocStore {
     }
 }
 
-fn heading_from_node(node: &BlockNode) -> Option<(&str, u8, &str)> {
-    let BlockContent::Paragraph { kind, text, .. } = &node.content else {
+fn heading_from_node(
+    node: &blocksuite_playground_doc::read::BlockNode,
+) -> Option<(&str, u8, &str)> {
+    let blocksuite_playground_doc::read::BlockContent::Paragraph { kind, text, .. } = &node.content
+    else {
         return None;
     };
     let level = match kind {
@@ -819,5 +921,206 @@ mod tests {
                 .any(|m| m.id == "doc-sync")
         );
         assert_eq!(store.link_graph.outbound_edges("doc-sync").len(), 1);
+    }
+
+    #[test]
+    fn workspace_rename_writes_root_meta_and_delete_switches_or_rebuilds_clean_workspace() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let initial_id = store.active_workspace().id.clone();
+        assert!(!store.rename_workspace("   "));
+        assert!(store.rename_workspace("Design Handbook"));
+        assert_eq!(store.active_workspace().name, "Design Handbook");
+        assert_eq!(
+            read_root_workspace_name(store.directory.db().root()).as_deref(),
+            Some("Design Handbook")
+        );
+
+        let second_bucket =
+            crate::doc_store::WorkspaceBucket::empty_for_workspace("ws-second").expect("bucket");
+        store.workspaces.push(crate::doc_store::DesktopWorkspace {
+            id: "ws-second".into(),
+            name: "Second Space".into(),
+            kind: crate::doc_store::WorkspaceKind::Local,
+            synced: true,
+        });
+        let second_idx = store.workspaces.len() - 1;
+        store.workspace_buckets.insert(second_idx, second_bucket);
+        store.switch_workspace(second_idx);
+        assert_eq!(store.active_workspace().id, "ws-second");
+
+        assert_eq!(
+            store.delete_active_workspace().as_deref(),
+            Some("ws-second")
+        );
+        assert_eq!(store.workspaces.len(), 2);
+        assert_eq!(store.active_workspace().id, initial_id);
+        assert_eq!(store.active_workspace().name, "Design Handbook");
+
+        let next_rem = store.workspaces[1].id.clone();
+        assert_eq!(
+            store.delete_active_workspace().as_deref(),
+            Some(initial_id.as_str())
+        );
+        assert_eq!(store.workspaces.len(), 1);
+        assert_eq!(store.active_workspace().id, next_rem);
+
+        assert_eq!(
+            store.delete_active_workspace().as_deref(),
+            Some(next_rem.as_str())
+        );
+        assert_eq!(store.workspaces.len(), 1);
+        assert_ne!(store.active_workspace().id, next_rem);
+        assert_eq!(store.active_workspace().name, "Local Workspace");
+    }
+
+    #[test]
+    fn page_and_journal_templates_clone_body_and_survive_cold_reopen() {
+        use blocksuite_playground_doc::read::BlockContent;
+        use ui_tokens::ThemeMode;
+
+        const NOW: i64 = 1_764_400_000;
+        let storage = std::rc::Rc::new(crate::doc_store::LocalUpdates::default());
+        let (state, sessions) = crate::DesktopAppState::open_local(
+            &storage.0.borrow(),
+            ThemeMode::Light,
+            "2026-12-02",
+            NOW,
+        )
+        .expect("open showcase");
+        let (platform, app, handle, _) =
+            crate::editor_host::tests::open_test_shell(state, 1280, 800);
+
+        let body_texts_and_ids = |doc: &DesktopDocStore, id: &str| -> (Vec<String>, Vec<String>) {
+            let entry = doc.get_doc(id).expect("doc exists");
+            let root = entry.snapshot.root.as_ref().expect("root snapshot");
+            let mut ids = Vec::new();
+            let mut texts = Vec::new();
+            for child in &root.children {
+                if !child.is_page_visible_note() {
+                    continue;
+                }
+                for node in child.walk() {
+                    ids.push(node.id.clone());
+                    let text = match &node.content {
+                        BlockContent::Paragraph { text, .. } | BlockContent::List { text, .. } => {
+                            text.plain.clone()
+                        }
+                        _ => String::new(),
+                    };
+                    if !text.trim().is_empty() {
+                        texts.push(text);
+                    }
+                }
+            }
+            (ids, texts)
+        };
+
+        let (tpl_id, page_id, journal_id, linked_id, plain_id, tpl_body_ids) = app.update(|app| {
+            handle
+                .update(app, |shell, _, cx| {
+                    let local_ws = shell.bind_local_workspaces(sessions, storage.clone(), NOW, cx);
+                    let store = &mut shell.state.store;
+                    let tpl_id =
+                        store.create_doc("Meeting Template", DocMode::Page, None, NOW + 10);
+                    assert!(!tpl_id.is_empty());
+                    assert!(
+                        store
+                            .append_paragraph(&tpl_id, "Template Intro", NOW + 11)
+                            .is_some()
+                    );
+                    assert!(
+                        store
+                            .append_paragraph(&tpl_id, "Verify exports", NOW + 12)
+                            .is_some()
+                    );
+                    assert!(store.set_doc_is_template(&tpl_id, true));
+                    assert!(
+                        store.set_template_settings(crate::doc_store::TemplateDocSettings {
+                            enable_page_template: true,
+                            page_template_id: Some(tpl_id.clone()),
+                            journal_template_id: Some(tpl_id.clone()),
+                        })
+                    );
+
+                    let (tpl_ids, tpl_texts) = body_texts_and_ids(store, &tpl_id);
+                    assert_eq!(tpl_texts, vec!["Template Intro", "Verify exports"]);
+
+                    let page_id = store.create_doc("Project Plan", DocMode::Page, None, NOW + 100);
+                    let (page_ids, page_texts) = body_texts_and_ids(store, &page_id);
+                    assert_eq!(page_texts, vec!["Template Intro", "Verify exports"]);
+                    assert!(page_ids.iter().all(|id| !tpl_ids.contains(id)));
+                    assert!(!store.doc_is_template(&page_id));
+
+                    let journal_id = store.create_doc(
+                        "2026-12-03",
+                        DocMode::Page,
+                        Some("2026-12-03".into()),
+                        NOW + 200,
+                    );
+                    let (_, journal_texts) = body_texts_and_ids(store, &journal_id);
+                    assert_eq!(journal_texts, vec!["Template Intro", "Verify exports"]);
+                    assert!(!store.doc_is_template(&journal_id));
+                    assert_eq!(
+                        store
+                            .get_doc(&journal_id)
+                            .unwrap()
+                            .meta
+                            .journal_date
+                            .as_deref(),
+                        Some("2026-12-03")
+                    );
+
+                    let linked_id = store.create_linked_doc(
+                        "Inline Ref".into(),
+                        DocMode::Page,
+                        NOW + 300,
+                        "inline-intent-1",
+                    );
+                    let (_, linked_texts) = body_texts_and_ids(store, &linked_id);
+                    assert!(linked_texts.is_empty());
+
+                    assert!(
+                        store.set_template_settings(crate::doc_store::TemplateDocSettings {
+                            enable_page_template: false,
+                            page_template_id: Some(tpl_id.clone()),
+                            journal_template_id: Some(tpl_id.clone()),
+                        })
+                    );
+                    let plain_id = store.create_doc("Plain Note", DocMode::Page, None, NOW + 400);
+                    let (_, plain_texts) = body_texts_and_ids(store, &plain_id);
+                    assert!(plain_texts.is_empty());
+
+                    shell.flush_persistence();
+                    local_ws.save();
+                    (tpl_id, page_id, journal_id, linked_id, plain_id, tpl_ids)
+                })
+                .unwrap()
+        });
+        platform.run_until_parked();
+
+        let (mut reopened, _) = crate::DesktopAppState::open_local(
+            &storage.0.borrow(),
+            ThemeMode::Light,
+            "2026-12-02",
+            NOW + 500,
+        )
+        .expect("reopen local");
+        reopened
+            .store
+            .ensure_doc_hydrated(&page_id)
+            .expect("hydrate page");
+        reopened
+            .store
+            .ensure_doc_hydrated(&journal_id)
+            .expect("hydrate journal");
+        let (re_page_ids, re_page_texts) = body_texts_and_ids(&reopened.store, &page_id);
+        assert_eq!(re_page_texts, vec!["Template Intro", "Verify exports"]);
+        assert!(re_page_ids.iter().all(|id| !tpl_body_ids.contains(id)));
+        let (_, re_journal_texts) = body_texts_and_ids(&reopened.store, &journal_id);
+        assert_eq!(re_journal_texts, vec!["Template Intro", "Verify exports"]);
+        assert!(reopened.store.doc_is_template(&tpl_id));
+        assert!(!reopened.store.doc_is_template(&page_id));
+        assert!(reopened.store.get_doc(&linked_id).is_some());
+        assert!(reopened.store.get_doc(&plain_id).is_some());
     }
 }

@@ -107,6 +107,8 @@ pub struct DesktopAppState {
     pub theme: ThemeMode,
     pub theme_preference: ThemePreference,
     pub system_theme: ThemeMode,
+    pub display_language: String,
+    pub(crate) prefs_path: Option<std::path::PathBuf>,
     pub default_doc_mode: DocMode,
     pub editor_font: EditorFontPreferences,
     pub today_date: String,
@@ -254,11 +256,19 @@ impl DesktopAppState {
             ThemeMode::Light => ThemePreference::Light,
             ThemeMode::Dark => ThemePreference::Dark,
         };
+        #[cfg(target_arch = "wasm32")]
+        let prefs_path = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let prefs_path = crate::workbench::preferences::default_prefs_path();
+        let display_language =
+            crate::workbench::preferences::load_language_from(prefs_path.as_deref());
 
         Self {
             theme,
             theme_preference,
             system_theme: theme,
+            display_language,
+            prefs_path,
             default_doc_mode: DocMode::Page,
             editor_font: EditorFontPreferences::default(),
             today_date: today_date.to_string(),
@@ -315,6 +325,12 @@ impl DesktopAppState {
         if self.theme_preference == ThemePreference::System {
             self.theme = system_theme;
         }
+    }
+
+    /// Bind an explicit JSON preferences file path and reload `display_language` from it.
+    pub fn bind_prefs_path(&mut self, path: std::path::PathBuf) {
+        self.display_language = crate::workbench::preferences::load_language_from(Some(&path));
+        self.prefs_path = Some(path);
     }
 
     pub(crate) fn current_scope(&self) -> Scope {

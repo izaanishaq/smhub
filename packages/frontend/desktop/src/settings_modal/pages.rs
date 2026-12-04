@@ -9,11 +9,9 @@ use ui::{
 use ui_tokens::icons;
 
 use super::{
-    MODAL_ID, SettingsModal, WorkspaceSummary,
-    controls::{
-        FocusStops, control_row, control_section, description_text, picker, readonly_select,
-        section, value_row,
-    },
+    MODAL_ID, SettingsModal,
+    controls::{FocusStops, control_row, control_section, description_text, picker, section},
+    i18n::{SettingsStrings, strings_for},
     new_doc_default_mode,
 };
 use crate::{DesktopFlexExt, DesktopPalette, state::ThemePreference};
@@ -25,21 +23,23 @@ pub(super) enum Page {
     Editor,
     Shortcuts,
     Preference,
+    Properties,
     Storage,
     About,
 }
 
 impl Page {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Editor,
         Self::Shortcuts,
         Self::Preference,
+        Self::Properties,
         Self::Storage,
         Self::About,
     ];
     pub(super) const GENERAL: [Self; 3] = [Self::Appearance, Self::Editor, Self::Shortcuts];
-    pub(super) const WORKSPACE: [Self; 2] = [Self::Preference, Self::Storage];
+    pub(super) const WORKSPACE: [Self; 3] = [Self::Preference, Self::Properties, Self::Storage];
 
     pub(super) fn labels(self) -> (&'static str, &'static str) {
         match self {
@@ -47,6 +47,7 @@ impl Page {
             Self::Editor => ("Editor", "desktop.settings.editor"),
             Self::Shortcuts => ("Shortcuts", "desktop.settings.shortcuts"),
             Self::Preference => ("Preference", "desktop.settings.preference"),
+            Self::Properties => ("Properties", "desktop.settings.properties"),
             Self::Storage => ("Storage", "desktop.settings.storage"),
             Self::About => ("About", "desktop.settings.about"),
         }
@@ -54,6 +55,18 @@ impl Page {
 
     pub(super) fn id(self) -> &'static str {
         self.labels().1
+    }
+
+    pub(super) fn nav_label(self, t: &SettingsStrings) -> &'static str {
+        match self {
+            Self::Appearance => t.nav_appearance,
+            Self::Editor => t.nav_editor,
+            Self::Shortcuts => t.nav_shortcuts,
+            Self::Preference => t.nav_preference,
+            Self::Properties => t.nav_properties,
+            Self::Storage => t.nav_storage,
+            Self::About => t.nav_about,
+        }
     }
 
     #[cfg(test)]
@@ -67,6 +80,7 @@ impl Page {
             Self::Editor => &icons::PEN,
             Self::Shortcuts => &icons::KEYBOARD,
             Self::Preference => &icons::PAGE,
+            Self::Properties => &icons::TAG,
             Self::Storage => &icons::ATTACHMENT,
             Self::About => &icons::INFORMATION,
         }
@@ -84,19 +98,12 @@ impl SettingsModal {
     ) -> impl IntoElement + use<> {
         use DocMode::{Edgeless, Page as PageMode};
         let palette = self.palette;
-        let values = |title, rows: &[(&'static str, &str)]| {
-            section(
-                title,
-                rows.iter()
-                    .map(|&(label, value)| value_row(label, value.to_owned(), palette)),
-                palette,
-            )
-        };
+        let t = strings_for(&self.shell.read(app).state().display_language);
         let (title, description, sections) = match page {
             Page::Appearance => (
-                "Appearance settings",
-                "Customize your AFFiNE appearance",
-                self.appearance(stacked, stops, window, app),
+                t.appearance_title,
+                t.appearance_desc,
+                self.appearance(t, stacked, stops, window, app),
             ),
             Page::Editor => {
                 let default_mode = new_doc_default_mode(self.shell.read(app).state());
@@ -104,23 +111,23 @@ impl SettingsModal {
                 let font_size = self.shell.read(app).state().editor_font.size();
                 let full_width = self.shell.read(app).state().full_width_layout();
                 (
-                    "Editor settings",
-                    "Preferences for creating and editing documents",
+                    t.editor_title,
+                    t.editor_desc,
                     vec![
                         section(
-                            Some("General"),
+                            Some(t.editor_general_section),
                             [
                                 control_row(
-                                    "New Doc Default Mode",
-                                    "Choose how new documents open.",
+                                    t.new_doc_default_mode,
+                                    t.new_doc_default_mode_desc,
                                     picker(
                                         &self.shell,
                                         palette,
                                         [
-                                            ("desktop.settings.mode.page", "Page", PageMode),
+                                            ("desktop.settings.mode.page", t.mode_page, PageMode),
                                             (
                                                 "desktop.settings.mode.edgeless",
-                                                "Edgeless",
+                                                t.mode_edgeless,
                                                 Edgeless,
                                             ),
                                         ],
@@ -134,8 +141,8 @@ impl SettingsModal {
                                     palette,
                                 ),
                                 control_row(
-                                    "Font Style",
-                                    "Choose the typeface for document text.",
+                                    t.font_style,
+                                    t.font_style_desc,
                                     picker(
                                         &self.shell,
                                         palette,
@@ -154,8 +161,8 @@ impl SettingsModal {
                                     palette,
                                 ),
                                 control_row(
-                                    "Font Size",
-                                    "Choose the base size for document text.",
+                                    t.font_size,
+                                    t.font_size_desc,
                                     super::font_size::slider(
                                         &self.shell,
                                         font_size,
@@ -171,15 +178,19 @@ impl SettingsModal {
                             palette,
                         ),
                         control_section(
-                            "Page",
-                            "Default page width",
-                            "Choose the default width for pages.",
+                            t.page_section,
+                            t.default_page_width,
+                            t.default_page_width_desc,
                             picker(
                                 &self.shell,
                                 palette,
                                 [
-                                    ("desktop.settings.page_width.standard", "Standard", false),
-                                    ("desktop.settings.page_width.full", "Full width", true),
+                                    (
+                                        "desktop.settings.page_width.standard",
+                                        t.page_width_standard,
+                                        false,
+                                    ),
+                                    ("desktop.settings.page_width.full", t.page_width_full, true),
                                 ],
                                 full_width,
                                 crate::DesktopAppState::set_full_width_layout,
@@ -194,48 +205,35 @@ impl SettingsModal {
                 )
             }
             Page::Shortcuts => (
-                "Keyboard shortcuts",
-                "Shortcuts for the workbench and editor",
-                shortcuts(app.platform_info().is_mac(), palette),
+                t.shortcuts_title,
+                t.shortcuts_desc,
+                shortcuts(app.platform_info().is_mac(), t, palette),
             ),
-            Page::Preference => {
-                let workspace = WorkspaceSummary::of(self.shell.read(app));
-                (
-                    "Workspace preference",
-                    "Your current workspace and its connection",
-                    vec![values(
-                        Some("Workspace"),
-                        &[
-                            ("Workspace name", &workspace.name),
-                            ("Sync status", workspace.sync),
-                        ],
-                    )],
-                )
-            }
-            Page::Storage => {
-                let (storage, detail) = WorkspaceSummary::of(self.shell.read(app)).storage;
-                let panel = setting_row(storage.clone(), detail, palette)
-                    .snapshot(STORAGE_PANEL, Some(MODAL_ID))
-                    .snapshot_text(format!("{storage}\n{detail}"))
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(palette.bg_surface);
-                (
-                    "Storage",
-                    "You can view current workspace's storage and files here.",
-                    vec![section(None, [panel], palette)],
-                )
-            }
+            Page::Preference => (
+                t.preference_title,
+                t.preference_desc,
+                self.workspace_preference_sections(stacked, stops, window, app),
+            ),
+            Page::Properties => (
+                t.properties_title,
+                t.properties_desc,
+                self.workspace_properties_sections(stops, window, app),
+            ),
+            Page::Storage => (
+                t.storage_title,
+                t.storage_desc,
+                self.workspace_storage_sections(stacked, stops, window, app),
+            ),
             Page::About => {
                 let versions = div().flex().flex_col().gap(px(25.0)).children([
                     setting_row("AFFiNE", APP_VERSION, palette),
-                    setting_row("Editor version", APP_VERSION, palette),
-                    setting_row("Desktop build", env!("CARGO_PKG_VERSION"), palette),
+                    setting_row(t.editor_version, APP_VERSION, palette),
+                    setting_row(t.desktop_build, env!("CARGO_PKG_VERSION"), palette),
                 ]);
                 (
-                    "About AFFiNE",
-                    "Information about AFFiNE",
-                    vec![section(Some("Version"), [versions], palette)],
+                    t.about_title,
+                    t.about_desc,
+                    vec![section(Some(t.version_section), [versions], palette)],
                 )
             }
         };
@@ -243,6 +241,7 @@ impl SettingsModal {
         content.style().max_size.width = Some(px(560.0).into());
         let title = div()
             .snapshot(ui::snap_id!("{}.title", page.id()), Some(MODAL_ID))
+            .snapshot_text(title)
             .text_size(px(16.0))
             .line_height(px(24.0))
             .font_weight(FontWeight::SEMIBOLD)
@@ -265,6 +264,7 @@ impl SettingsModal {
 
     fn appearance(
         &self,
+        t: &SettingsStrings,
         stacked: bool,
         stops: &mut FocusStops,
         window: &mut Window,
@@ -272,10 +272,11 @@ impl SettingsModal {
     ) -> Vec<Div> {
         use ThemePreference::{Dark, Light, System};
         let palette = self.palette;
+        let mode = self.shell.read(app).state().theme;
         let scheme = [
-            ("desktop.settings.theme.light", "Light", Light),
-            ("desktop.settings.theme.dark", "Dark", Dark),
-            ("desktop.settings.theme.system", "System", System),
+            ("desktop.settings.theme.light", t.theme_light, Light),
+            ("desktop.settings.theme.dark", t.theme_dark, Dark),
+            ("desktop.settings.theme.system", t.theme_system, System),
         ];
         let scheme = picker(
             &self.shell,
@@ -292,32 +293,29 @@ impl SettingsModal {
             .flex_col()
             .gap(px(20.0))
             .child(control_row(
-                "Color Scheme",
-                "Choose the color scheme used by AFFiNE.",
+                t.color_scheme,
+                t.color_scheme_desc,
                 scheme,
                 stacked,
                 palette,
             ))
             .child(control_row(
-                "Display language",
-                "Select the language for the interface.",
-                readonly_select("desktop.settings.appearance.language", "English", palette),
+                t.display_language,
+                t.display_language_desc,
+                super::language::selector(&self.shell, palette, mode, stops, window, app),
                 stacked,
                 palette,
             ));
-        vec![section(Some("Theme"), [rows], palette)]
+        vec![section(Some(t.theme_section), [rows], palette)]
     }
 }
-
-/// The storage panel of the `Storage` page.
-const STORAGE_PANEL: &str = "desktop.settings.storage.panel";
 
 /// The web `0.27.5` build that this shell matches. The web app reports its package version as
 /// both the app version and the editor version.
 const APP_VERSION: &str = "0.27.5";
 
 /// A web `SettingRow` without a control: a 14px semibold name over a 12px secondary description.
-fn setting_row(
+pub(super) fn setting_row(
     name: impl Into<SharedString>,
     desc: impl Into<SharedString>,
     palette: DesktopPalette,
@@ -336,7 +334,7 @@ fn setting_row(
         )
 }
 
-fn shortcuts(mac: bool, palette: DesktopPalette) -> Vec<Div> {
+fn shortcuts(mac: bool, t: &SettingsStrings, palette: DesktopPalette) -> Vec<Div> {
     let (command, shift, alt) = if mac {
         ("⌘", "⇧", "⌥")
     } else {
@@ -361,12 +359,12 @@ fn shortcuts(mac: bool, palette: DesktopPalette) -> Vec<Div> {
     };
     vec![
         section(
-            Some("General"),
-            [shortcut("Quick Search", format!("{command}K"))],
+            Some(t.editor_general_section),
+            [shortcut(t.shortcut_quick_search, format!("{command}K"))],
             palette,
         ),
         section(
-            Some("Editor"),
+            Some(t.shortcuts_editor_section),
             [
                 shortcut("Undo", format!("{command}Z")),
                 shortcut("Redo", format!("{command}{shift}Z")),
