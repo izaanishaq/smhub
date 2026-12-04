@@ -1,5 +1,7 @@
 use std::fmt::Write;
 
+use anyhow::{Context as _, Result};
+
 use blocksuite_editor::{
     clipboard::sanitize::sanitize_url,
     database::{format_database_date, format_database_number, format_database_progress},
@@ -15,7 +17,7 @@ use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use crate::doc_store::{DesktopDocStore, LiveDocEntry};
 
-use super::base64;
+use super::{base64, image_mime, markdown_escape};
 use playground::room_client::BlobMap;
 
 #[derive(Clone, Copy)]
@@ -34,7 +36,7 @@ pub(super) fn markdown(
     store: &DesktopDocStore,
     origin: &str,
     workspace: &str,
-) -> String {
+) -> Result<String> {
     let mut out = format!(
         "# {}\n\n",
         markdown_text(&entry.meta.title.replace('\n', " "))
@@ -48,8 +50,8 @@ pub(super) fn markdown(
         workspace,
         images: None,
     }
-    .write_body(entry, &mut out);
-    out
+    .write_body(entry, &mut out)?;
+    Ok(out)
 }
 
 pub(super) fn html(
@@ -58,7 +60,7 @@ pub(super) fn html(
     origin: &str,
     workspace: &str,
     images: Option<&BlobMap>,
-) -> String {
+) -> Result<String> {
     let title = escape(&entry.meta.title);
     let mut out = format!(
         r#"<!doctype html>
@@ -84,25 +86,26 @@ figure{{margin:1em 0;break-inside:avoid}} img{{display:block;max-width:100%;heig
         workspace,
         images,
     }
-    .write_body(entry, &mut out);
+    .write_body(entry, &mut out)?;
     out.push_str("</main></body></html>\n");
-    out
+    Ok(out)
 }
 
 impl<'a> Document<'a> {
-    fn write_body(self, entry: &LiveDocEntry, out: &mut String) {
+    fn write_body(self, entry: &LiveDocEntry, out: &mut String) -> Result<()> {
         if let Some(root) = &entry.snapshot.root {
             for note in root
                 .children
                 .iter()
                 .filter(|node| node.is_page_visible_note())
             {
-                self.write_blocks(&note.children, out);
+                self.write_blocks(&note.children, out)?;
             }
         }
+        Ok(())
     }
 
-    fn write_blocks(self, blocks: &[BlockNode], out: &mut String) {
+    fn write_blocks(self, blocks: &[BlockNode], out: &mut String) -> Result<()> {
         let mut remaining = blocks;
         while let Some((block, rest)) = remaining.split_first() {
             if let BlockContent::List { kind, .. } = &block.content {
@@ -121,7 +124,7 @@ impl<'a> Document<'a> {
                     let _ = writeln!(out, "<{tag}{start}>");
                 }
                 for item in remaining.iter().take(count) {
-                    self.list_item(item, out);
+                    self.list_item(item, out)?;
                 }
                 if self.html {
                     let _ = writeln!(out, "</{tag}>");
@@ -130,13 +133,14 @@ impl<'a> Document<'a> {
                 }
                 remaining = remaining.get(count..).unwrap_or_default();
             } else {
-                self.write_block(block, out);
+                self.write_block(block, out)?;
                 remaining = rest;
             }
         }
+        Ok(())
     }
 
-    fn list_item(self, block: &BlockNode, out: &mut String) {
+    fn list_item(self, block: &BlockNode, out: &mut String) -> Result<()> {
         let BlockContent::List {
             kind,
             checked,
@@ -146,7 +150,7 @@ impl<'a> Document<'a> {
             ..
         } = &block.content
         else {
-            return;
+            return Ok(());
         };
         let text = self.inline(text);
         if self.html {
@@ -159,7 +163,7 @@ impl<'a> Document<'a> {
             } else {
                 let _ = write!(out, "<li>{text}");
             }
-            self.write_blocks(&block.children, out);
+            self.write_blocks(&block.children, out)?;
             out.push_str("</li>\n");
         } else {
             let prefix = match kind {
@@ -179,17 +183,18 @@ impl<'a> Document<'a> {
             let _ = writeln!(
                 out,
                 "{prefix}{}",
-                text.replace('\n', &format!("  \n{indent}"))
+                markdown_escape::block_prefixes(&text).replace('\n', &format!("  \n{indent}"))
             );
             let mut children = String::new();
-            self.write_blocks(&block.children, &mut children);
+            self.write_blocks(&block.children, &mut children)?;
             for line in children.trim_end().lines() {
                 let _ = writeln!(out, "{indent}{line}");
             }
         }
+        Ok(())
     }
 
-    fn write_block(self, block: &BlockNode, out: &mut String) {
+    fn write_block(self, block: &BlockNode, out: &mut String) -> Result<()> {
         match &block.content {
             BlockContent::Paragraph { kind, text, .. } => {
                 let text = self.inline(text);
@@ -213,6 +218,11 @@ impl<'a> Document<'a> {
                     {
                         let _ = write!(out, "{} ", "#".repeat(level));
                     }
+                    let text = if *kind == ParagraphType::Text {
+                        markdown_escape::block_prefixes(&text)
+                    } else {
+                        text
+                    };
                     let _ = writeln!(out, "{}\n", text.replace('\n', "  \n"));
                 }
             }
@@ -236,7 +246,7 @@ impl<'a> Document<'a> {
             }
             BlockContent::Callout { icon, text, .. } => {
                 let mut children = String::new();
-                self.write_blocks(&block.children, &mut children);
+                self.write_blocks(&block.children, &mut children)?;
                 let text = self.inline(text);
                 if self.html {
                     let _ = writeln!(
@@ -251,7 +261,7 @@ impl<'a> Document<'a> {
                     }
                     out.push('\n');
                 }
-                return;
+                return Ok(());
             }
             BlockContent::Table(table) => self.table(self.simple_rows(table), out),
             BlockContent::Database(data) => {
@@ -264,7 +274,7 @@ impl<'a> Document<'a> {
                     }
                 }
                 self.table(self.database_rows(data), out);
-                return;
+                return Ok(());
             }
             BlockContent::Latex { latex } => {
                 if self.html {
@@ -292,11 +302,12 @@ impl<'a> Document<'a> {
             } => {
                 let image = self
                     .images
+                    .filter(|_| !source_id.is_empty())
                     .and_then(|blobs| blobs.get(source_id))
                     .map(|bytes| bytes.as_slice());
-                if let Some((mime, data)) =
-                    image.and_then(|data| image_mime(data).map(|mime| (mime, data)))
-                {
+                if let Some(data) = image {
+                    let mime = image_mime::sniff(data)
+                        .context("Cannot export this document because it contains an unsupported image format.")?;
                     out.push_str("<figure><img alt=\"\"");
                     for (name, size) in [("width", width), ("height", height)] {
                         if let Some(size) = size.filter(|size| size.is_finite() && *size >= 1.0) {
@@ -325,17 +336,17 @@ impl<'a> Document<'a> {
                         embed_depth: 1,
                         ..self
                     }
-                    .write_body(entry, out);
+                    .write_body(entry, out)?;
                 } else {
                     self.document_link(page_id, out);
                 }
-                return;
+                return Ok(());
             }
             BlockContent::SurfaceRef { caption, .. }
             | BlockContent::Attachment { name: caption, .. } => self.caption(caption, out),
             _ => {}
         }
-        self.write_blocks(&block.children, out);
+        self.write_blocks(&block.children, out)
     }
 
     fn document_title(self, id: &str) -> Option<&'a str> {
@@ -716,22 +727,6 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
-}
-
-fn image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else if bytes.starts_with(b"BM") {
-        Some("image/bmp")
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

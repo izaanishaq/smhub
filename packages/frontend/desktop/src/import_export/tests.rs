@@ -243,6 +243,85 @@ fn visual_exports_embed_uncaptioned_images_with_the_original_pixels() -> Result<
 }
 
 #[test]
+fn visual_exports_embed_avif_and_report_unsupported_images() -> Result<()> {
+    let mut store = DesktopDocStore::seed_showcase(TODAY);
+    let id = ImportedDoc::read(
+        ImportFormat::Markdown,
+        file("Palette.md", "# Palette"),
+        TIME,
+    )?
+    .install(&mut store, TIME)?;
+    let entry = store.get_doc(&id).context("Document")?;
+    let mut edit = PageDocSession::new(&id, 285)?;
+    edit.apply_remote_update_v1(&entry.session.encode_update_v1()?)?;
+    edit.add_block(
+        "swatch",
+        BlockSpec::Image {
+            source_id: "swatch".into(),
+            caption: String::new(),
+            width: 16.0,
+            height: 16.0,
+            xywh: None,
+        },
+        Some(&entry.note_id),
+        None,
+        TIME as u64,
+    )?;
+    assert!(store.apply_remote_doc_update(&id, &edit.encode_update_v1()?));
+    let entry = store.get_doc(&id).context("Document with a swatch")?;
+    let space = &store.active_workspace().id;
+
+    // A 16 by 16 red AVIF image.
+    let avif = base64::decode(concat!(
+        "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscg",
+        "AAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAAB",
+        "AAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAdAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQ",
+        "IAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAQAAAA",
+        "EAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2",
+        "lwbWEAAAAAAAAAAQABBAECgwQAAAAlbWRhdAoGGAz/2wCAMhMYAAAAUAAAAACpjmy2qrHGtoVA",
+    ))?;
+    let mut images = playground::room_client::BlobMap::default();
+    let vector_image = concat!("<", "svg xmlns='http://www.w3.org/2000/svg'/>");
+    for format in [
+        ExportFormat::Html,
+        ExportFormat::Png,
+        ExportFormat::Print,
+        ExportFormat::Pdf,
+    ] {
+        let render = |images: &playground::room_client::BlobMap| {
+            export(
+                entry,
+                format,
+                &store,
+                "https://app.affine.pro",
+                space,
+                Some(images),
+            )
+        };
+        images.remove("swatch");
+        let missing = String::from_utf8(render(&images)?.bytes)?;
+        assert!(!missing.contains("<img"));
+        images.insert("swatch".into(), Arc::new(avif.clone()));
+        let html = String::from_utf8(render(&images)?.bytes)?;
+        let (_, tail) = html
+            .split_once(r#"<img alt="" width="16" height="16" src="data:image/avif;base64,"#)
+            .context("Uncaptioned AVIF image")?;
+        let (data, _) = tail.split_once('"').context("End of image source")?;
+        assert_eq!(base64::decode(data)?, avif);
+        assert!(!html.contains("<figcaption>"));
+
+        for unsupported in [b"unknown format".as_slice(), vector_image.as_bytes()] {
+            images.insert("swatch".into(), Arc::new(unsupported.to_vec()));
+            let Err(error) = render(&images) else {
+                bail!("Visual export accepted an unsupported image format.");
+            };
+            assert!(error.to_string().contains("unsupported image format"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_payload_reads_base64_and_legacy_arrays_under_the_file_limit() -> Result<()> {
     let snapshot = Snapshot {
         version: 1,
@@ -411,9 +490,182 @@ fn markdown_roundtrip_keeps_punctuation_emphasis_and_link_targets() -> Result<()
 }
 
 #[test]
-fn markdown_roundtrip_keeps_nested_lists_and_long_code_fences() -> Result<()> {
+fn markdown_exports_roundtrip_text_hard_breaks_and_block_types() -> Result<()> {
+    use blocksuite_playground_doc::schema::{ListType, ParagraphType};
+
+    let paragraphs = [
+        ("# Release draft", r"\# Release draft"),
+        ("> 5 units", r"\> 5 units"),
+        ("1. literal text", r"1\. literal text"),
+        ("- literal dash", r"\- literal dash"),
+        ("+ literal plus", r"\+ literal plus"),
+        ("* literal star", r"\* literal star"),
+        ("1) literal paren", r"1\) literal paren"),
+        ("```text", r"\`\`\`text"),
+        ("~~~text", r"\~\~\~text"),
+        ("---", r"\---"),
+        ("* * *", r"\* \* \*"),
+        ("v0.27.5 - ready", "v0.27.5 - ready"),
+        (
+            r"# Release [draft] *note* ~test~ \path",
+            r"\# Release \[draft\] \*note\* \~test\~ \\path",
+        ),
+        ("# Release draft\nnext", "\\# Release draft  \nnext"),
+        ("Opening\n# Release draft", "Opening  \n\\# Release draft"),
+        ("$$", r"\$$"),
+        ("Opening\n$$\nClosing", "Opening  \n\\$$  \nClosing"),
+    ];
+    let headings_and_quotes = [
+        (ParagraphType::H2, "Real heading", "## Real heading"),
+        (ParagraphType::Quote, "Real quote", "> Real quote"),
+    ];
+    let lists = [
+        (
+            ListType::Bulleted,
+            false,
+            "# Literal in bullet\n- continuation [draft]",
+            "- \\# Literal in bullet  \n  \\- continuation \\[draft\\]",
+        ),
+        (
+            ListType::Numbered,
+            false,
+            "1. Literal in order\n$$",
+            "1. 1\\. Literal in order  \n   \\$$",
+        ),
+        (
+            ListType::Todo,
+            false,
+            "# Release [draft]",
+            r"- [ ] \# Release \[draft\]",
+        ),
+        (
+            ListType::Todo,
+            true,
+            "1. Literal *note*\n+ Plus",
+            "- [x] 1\\. Literal \\*note\\*  \n  \\+ Plus",
+        ),
+    ];
     let mut store = DesktopDocStore::seed_showcase(TODAY);
-    let original = "# Notes\n\n- Parent\n    1. Child\n        - [x] Grandchild\n- Sibling\n\n````markdown\nExample:\n```rust\nfn main() {}\n```\n````\n\n~~~text\nTilde fence\n~~~\n";
+    let id = ImportedDoc::read(
+        ImportFormat::Markdown,
+        file("Release.md", "# Release"),
+        TIME,
+    )?
+    .install(&mut store, TIME)?;
+    let entry = store.get_doc(&id).context("Document")?;
+    let mut edit = PageDocSession::new(&id, 285)?;
+    edit.apply_remote_update_v1(&entry.session.encode_update_v1()?)?;
+
+    let vacant = entry
+        .snapshot
+        .root
+        .as_ref()
+        .context("Document root")?
+        .children
+        .iter()
+        .find(|node| node.id == entry.note_id)
+        .and_then(|note| note.children.first())
+        .context("Empty paragraph")?;
+    edit.delete_block_subtree(&entry.note_id, &vacant.id, TIME as u64)?;
+    let mut expected = Vec::new();
+    let mut lines = vec!["# Release"];
+    for (kind, text, line) in paragraphs
+        .map(|(text, line)| (ParagraphType::Text, text, line))
+        .into_iter()
+        .chain(headings_and_quotes)
+    {
+        edit.add_block(
+            &format!("paragraph-{}", expected.len()),
+            BlockSpec::Paragraph {
+                paragraph_type: kind,
+                text: text.into(),
+            },
+            Some(&entry.note_id),
+            None,
+            TIME as u64,
+        )?;
+        expected.push(("affine:paragraph", kind.as_str(), text, false));
+        lines.push(line);
+    }
+    for (kind, checked, text, line) in lists {
+        edit.add_block(
+            &format!("list-{}", expected.len()),
+            BlockSpec::List {
+                list_type: kind,
+                text: text.into(),
+                checked,
+                order: None,
+            },
+            Some(&entry.note_id),
+            None,
+            TIME as u64,
+        )?;
+        expected.push(("affine:list", kind.as_str(), text, checked));
+        lines.push(line);
+    }
+    assert!(store.apply_remote_doc_update(&id, &edit.encode_update_v1()?));
+
+    for format in [ExportFormat::Markdown, ExportFormat::CopyMarkdown] {
+        let entry = store.get_doc(&id).context("Edited document")?;
+        let space = &store.active_workspace().id;
+        let output = export(entry, format, &store, "https://app.affine.pro", space, None)?;
+        let markdown = std::str::from_utf8(&output.bytes)?;
+        assert_eq!(
+            markdown
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            lines
+                .iter()
+                .flat_map(|line| line.lines())
+                .collect::<Vec<_>>(),
+        );
+        let imported = ImportedDoc::read(
+            ImportFormat::Markdown,
+            SourceFile {
+                name: output.name,
+                bytes: output.bytes,
+            },
+            TIME,
+        )?;
+        let snapshot = imported.page.read_page_snapshot()?;
+        let root = snapshot.root.context("Imported document root")?;
+        let note = root
+            .children
+            .iter()
+            .find(|node| node.is_page_visible_note())
+            .context("Imported note")?;
+        let actual = note
+            .children
+            .iter()
+            .map(|node| {
+                ensure!(
+                    node.children.is_empty(),
+                    "Unexpected children in {}",
+                    node.flavour
+                );
+                let (kind, text, checked) = match &node.content {
+                    BlockContent::Paragraph { kind, text, .. } => (kind.as_str(), text, false),
+                    BlockContent::List {
+                        kind,
+                        checked,
+                        text,
+                        ..
+                    } => (kind.as_str(), text, *checked),
+                    _ => bail!("Unexpected imported block: {}", node.flavour),
+                };
+                Ok((node.flavour.as_str(), kind, text.plain.as_str(), checked))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn markdown_roundtrip_keeps_list_continuations_children_and_long_code_fences() -> Result<()> {
+    let mut store = DesktopDocStore::seed_showcase(TODAY);
+    let original = "# Notes\n\n- Parent  \n  \\# continuation\n    1. Child\n        - [x] Grandchild\n- Sibling\n\n````markdown\nExample:\n```rust\nfn main() {}\n```\n````\n\n~~~text\nTilde fence\n~~~\n";
     let first = ImportedDoc::read(ImportFormat::Markdown, file("Notes.md", original), TIME)?
         .install(&mut store, TIME)?;
     let entry = store.get_doc(&first).context("First import")?;
@@ -426,7 +678,7 @@ fn markdown_roundtrip_keeps_nested_lists_and_long_code_fences() -> Result<()> {
         None,
     )?;
     let text = std::str::from_utf8(&md.bytes)?;
-    assert!(text.contains("- Parent\n  1. Child\n     - [x] Grandchild"));
+    assert!(text.contains("- Parent  \n  \\# continuation\n  1. Child\n     - [x] Grandchild"));
     assert!(text.contains("````markdown\nExample:\n```rust\nfn main() {}\n```\n````"));
     let second = ImportedDoc::read(
         ImportFormat::Markdown,
@@ -440,9 +692,11 @@ fn markdown_roundtrip_keeps_nested_lists_and_long_code_fences() -> Result<()> {
     for id in [first, second] {
         let entry = store.get_doc(&id).context("Imported entry")?;
         let root = entry.snapshot.root.as_ref().context("Root")?;
-        let parent = root.walk().find(|block| matches!(&block.content, BlockContent::List { text, .. } if text.plain == "Parent")).context("Parent")?;
+        let parent = root.walk().find(|block| matches!(&block.content, BlockContent::List { text, .. } if text.plain == "Parent\n# continuation")).context("Parent")?;
         let child = parent.children.first().context("Child")?;
         let grandchild = child.children.first().context("Grandchild")?;
+        assert_eq!(parent.children.len(), 1);
+        assert_eq!(child.children.len(), 1);
         use blocksuite_playground_doc::schema::ListType;
         assert!(
             matches!(&child.content, BlockContent::List { kind: ListType::Numbered, text, .. } if text.plain == "Child")

@@ -1,6 +1,9 @@
 mod base64;
 mod document;
+mod image_mime;
+mod markdown_escape;
 mod markdown_import;
+mod markdown_inline;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(target_arch = "wasm32")]
@@ -383,12 +386,12 @@ pub(crate) fn export(
         ExportFormat::Markdown | ExportFormat::CopyMarkdown => (
             ".md",
             "text/markdown;charset=utf-8",
-            document::markdown(entry, store, origin, workspace).into_bytes(),
+            document::markdown(entry, store, origin, workspace)?.into_bytes(),
         ),
         ExportFormat::Html | ExportFormat::Pdf | ExportFormat::Print | ExportFormat::Png => (
             ".html",
             "text/html;charset=utf-8",
-            document::html(entry, store, origin, workspace, images).into_bytes(),
+            document::html(entry, store, origin, workspace, images)?.into_bytes(),
         ),
     };
     let stem: String = entry
